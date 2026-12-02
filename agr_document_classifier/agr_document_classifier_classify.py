@@ -23,7 +23,7 @@ from utils.abc_utils import download_md_files_for_references, send_classificatio
     download_abc_model, set_job_failure, load_all_jobs, get_model_data, \
     set_blue_api_base_url, \
     get_cached_mod_id_from_abbreviation, get_cached_mod_species_map, transition_workflow_tag, \
-    get_current_workflow_status, get_reference_embedding, get_reference_abstract_text, \
+    get_reference_embedding, get_reference_abstract_text, \
     send_curation_status_to_abc
 from utils.abc_embeddings import (is_abc_embedding_model, get_profile, profile_pair_from_model,
                                   ABC_EMBEDDING_DIM, ABC_EMBEDDING_PROFILE, ABC_EMBEDDING_VERSION,
@@ -45,11 +45,9 @@ logger = logging.getLogger(__name__)
 FB_NO_GENETIC_DATA_TOPIC = "ATP:0000207"
 GENETIC_DATA_TOPIC = "ATP:0000402"
 
-# SCRUM-6203: an FB "no genetic data" paper only gets the "manual indexing status TBD" workflow
-# tag (ATP:0000359) -- i.e. only surfaces for manual indexing -- when the classifier's
-# positive-class confidence is at least this threshold.
-FB_NO_GENETIC_DATA_TBD_THRESHOLD = 0.5
-MANUAL_INDEXING_STATUS_TBD = "ATP:0000359"
+# SCRUM-6996: the model no longer sets the paper's manual indexing status to "TBD"
+# (ATP:0000359, added in SCRUM-6203). FlyBase finds these papers through the negated "genetic
+# data" tag, and a curator validating that tag sets "won't manually index" (SCRUM-6672).
 MANUAL_INDEXING_PROCESS = "ATP:0000273"
 
 # SCRUM-5764: ZFIN "molecular probe" papers -- references that only discuss the synthesis and
@@ -526,10 +524,8 @@ def send_no_genetic_data_tag(reference_curie, mod_abbr, species, classification,
     """Report an FB "no genetic data" classification (SCRUM-6669).
 
     A positive call ("this paper has no genetic data") is a negated "genetic data" topic tag
-    carrying the model's confidence; a negative call writes nothing. With a confidence of at
-    least FB_NO_GENETIC_DATA_TBD_THRESHOLD the paper also gets the "manual indexing status TBD"
-    workflow tag (SCRUM-6203), unless it already has a manual indexing status.
-    Returns whether the job can be marked a success.
+    carrying the model's confidence; a negative call writes nothing. No workflow tag is written
+    (SCRUM-6996). Returns whether the job can be marked a success.
     """
     if classification == 0:
         return True
@@ -545,17 +541,6 @@ def send_no_genetic_data_tag(reference_curie, mod_abbr, species, classification,
         confidence_level=confidence_level,
         tet_source_id=tet_source_id,
         ml_model_id=model_meta_data['ml_model_id'])
-    if result and conf_score is not None and conf_score >= FB_NO_GENETIC_DATA_TBD_THRESHOLD:
-        current_manual_indexing_status = get_current_workflow_status(
-            reference_curie, mod_abbr, MANUAL_INDEXING_PROCESS)
-        if current_manual_indexing_status is None:
-            transition_workflow_tag(reference_curie=reference_curie, mod_abbreviation=mod_abbr,
-                                    workflow_tag_atp_id=MANUAL_INDEXING_STATUS_TBD,
-                                    workflow_process_atp_id=MANUAL_INDEXING_PROCESS)
-        else:
-            logger.debug(f"Skipping workflow tag creation for {reference_curie}: "
-                         f"manual indexing workflow tag already exists "
-                         f"({current_manual_indexing_status})")
     return result
 
 
