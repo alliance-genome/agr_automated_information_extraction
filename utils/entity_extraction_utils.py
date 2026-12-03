@@ -20,7 +20,9 @@ from collections import Counter, defaultdict, deque
 import hashlib
 import json
 import logging
+import os
 import re
+import time
 import dill
 from transformers import pipeline
 try:
@@ -35,6 +37,9 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------- #
 ENTITY_CACHE_DIR = Path("/data/agr_entity_extraction/cache")
 ENTITY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+# A curated entity list on disk is rebuilt from the A-team once it is older than this, so that
+# newly curated entities (and changed taxa) reach the extraction (SCRUM-7067).
+ENTITY_CACHE_MAX_AGE_DAYS = float(os.environ.get("ENTITY_CACHE_MAX_AGE_DAYS", "7"))
 
 _MODEL_CACHE: Dict[Tuple[str, str], object] = {}
 _PIPE_CACHE: Dict[Tuple[str, str], Optional[object]] = {}
@@ -677,6 +682,32 @@ def _entity_cache_path(mod_abbr: str, entity_type: str) -> Path:
     return ENTITY_CACHE_DIR / f"{mod_abbr}_{entity_type}.json"
 
 
+def _read_entity_cache(cache_file: Path) -> Optional[dict]:
+    """The cached entity list in cache_file, or None when it has to be rebuilt.
+
+    SCRUM-7067: a file written before the strain-specific taxa existed has no "taxon_mapping".
+    It used to be read as an empty mapping, forever, since nothing rewrote the file: every strain
+    then got the MOD's default taxon (E. coli OP50 tagged as C. elegans). Such a file, and one
+    older than ENTITY_CACHE_MAX_AGE_DAYS, is now rebuilt instead.
+    """
+    if not cache_file.exists():
+        return None
+    age_days = (time.time() - cache_file.stat().st_mtime) / 86400
+    if age_days > ENTITY_CACHE_MAX_AGE_DAYS:
+        logger.info("Entity cache %s is %.1f days old; rebuilding it", cache_file, age_days)
+        return None
+    try:
+        with cache_file.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as error:
+        logger.warning("Entity cache %s is unreadable (%s); rebuilding it", cache_file, error)
+        return None
+    if not all(field in data for field in ("names", "mapping", "taxon_mapping")):
+        logger.info("Entity cache %s predates the taxon mapping; rebuilding it", cache_file)
+        return None
+    return data
+
+
 def get_all_curated_entities_cached(
     mod_abbreviation: str,
     entity_type_str: str,
@@ -691,12 +722,11 @@ def get_all_curated_entities_cached(
         return _ENTITY_CACHE[key]
 
     cache_file = _entity_cache_path(mod_abbreviation, entity_type_str)
-    if cache_file.exists():
-        with cache_file.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
+    data = _read_entity_cache(cache_file)
+    if data is not None:
         names = data["names"]
         mapping = data["mapping"]
-        taxon_mapping = data.get("taxon_mapping", {})
+        taxon_mapping = data["taxon_mapping"]
         _ENTITY_CACHE[key] = (names, mapping, taxon_mapping)
         return names, mapping, taxon_mapping
 
