@@ -69,3 +69,22 @@ def test_missing_cache_is_built(cache_dir):
     loader = mock.Mock(return_value=FRESH)
     assert _load(loader) == FRESH
     assert (cache_dir / "WB_strain.json").exists()
+
+
+def test_expired_cache_is_used_when_the_refresh_fails(cache_dir):
+    _write(cache_dir, {"names": FRESH[0], "mapping": FRESH[1], "taxon_mapping": FRESH[2]},
+           age_days=entity_extraction_utils.ENTITY_CACHE_MAX_AGE_DAYS + 1)
+    loader = mock.Mock(side_effect=RuntimeError("A-team down"))
+    assert _load(loader) == FRESH
+
+
+def test_refresh_failure_without_a_usable_cache_raises(cache_dir):
+    _write(cache_dir, {"names": ["OP50"], "mapping": {"OP50": "WB:WBStrain00041969"}})  # no taxon_mapping
+    loader = mock.Mock(side_effect=RuntimeError("A-team down"))
+    with pytest.raises(RuntimeError):
+        _load(loader)
+
+
+def test_cache_is_written_without_leaving_a_temporary_file(cache_dir):
+    _load(mock.Mock(return_value=FRESH))
+    assert [path.name for path in cache_dir.iterdir()] == ["WB_strain.json"]
