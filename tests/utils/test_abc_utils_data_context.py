@@ -160,10 +160,10 @@ class TestDefaultDataContextForMod:
     the ABC. ATP:0000325 was deprecated and every MOD moved off it in one cutover.
     """
 
-    def test_wb_topic_tags_take_the_root_term(self):
-        assert abc_utils.default_data_context_for_mod("WB") == "ATP:0000323"
+    def test_wb_topic_tags_take_experimentally_studied_data(self):
+        assert abc_utils.default_data_context_for_mod("WB") == "ATP:0000406"
 
-    def test_wb_entities_are_experimentally_studied_entities(self):
+    def test_wb_entities_take_experimentally_studied_data(self):
         assert abc_utils.default_data_context_for_mod("WB", has_entity=True) == "ATP:0000406"
 
     def test_fb_takes_experimental_data_whatever_the_shape(self):
