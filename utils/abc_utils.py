@@ -212,24 +212,27 @@ def _read_http_error_body(exc: HTTPError) -> str:
 #     ATP:0000323 data context
 #     |-- ATP:0000324 mentioned data -> ATP:0000360 background information
 #     |                                ATP:0000405 experimental data
-#     |                                  |-- ATP:0000406 experimentally studied entity
-#     |                                  +-- ATP:0000409 supporting experimental entity
+#     |                                  |-- ATP:0000406 experimentally studied data
+#     |                                  +-- ATP:0000409 supporting experimental data
 #     +-- ATP:0000404 nomenclature error
-# ATP:0000325 "experimentally studied data", the old default, was deprecated with
-# no parent; every MOD moved off it in one cutover (SCRUM-6815).
-DATA_CONTEXT_ROOT = "ATP:0000323"
+# The terms are neutral since 2026-12 (406 and 409 were labelled "... entity"): any
+# of them goes on a topic-only, an entity or a mixed tag. ATP:0000325 "experimentally
+# studied data", the old default, was deprecated with no parent; every MOD moved off
+# it (SCRUM-6815).
 DATA_CONTEXT_EXPERIMENTAL_DATA = "ATP:0000405"
-DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY = "ATP:0000406"
+DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA = "ATP:0000406"
 
-# (topic-only tag, tag with an entity) per MOD. WB topic tags take the root and
-# its entities are experimentally studied (Ceri Van Slyke, SCRUM-5697); FB asked
-# for experimental data on everything; ZFIN for experimentally studied entities.
-# The same table as DATA_CONTEXT_DEFAULTS in the ABC (topic_entity_tag_crud), which
-# the backfill applied.
+# (topic-only tag, tag with an entity) per MOD. WB puts experimentally studied data
+# on every tag, its classifiers' topic tags included (2026-12-04); FB asked for
+# experimental data on everything; ZFIN for experimental data on topic tags and
+# experimentally studied data on entities. Entity extractors carry their value on
+# the ml_model row (ATP:0000406 for every one but the ZFIN antibody extractor's
+# ATP:0000405), which wins over this table. The same table as DATA_CONTEXT_DEFAULTS
+# in the ABC (topic_entity_tag_crud), which the backfill applied.
 DATA_CONTEXT_DEFAULTS = {
-    "WB": (DATA_CONTEXT_ROOT, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY),
+    "WB": (DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA),
     "FB": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTAL_DATA),
-    "ZFIN": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY),
+    "ZFIN": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA),
 }
 DATA_CONTEXT_DEFAULT_OTHER_MODS = (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTAL_DATA)
 
