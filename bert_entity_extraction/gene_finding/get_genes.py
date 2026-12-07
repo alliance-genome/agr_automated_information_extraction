@@ -17,6 +17,7 @@
 
 from xml.etree import ElementTree
 
+import re
 import typing
 
 RAW = "raw"
@@ -28,7 +29,8 @@ BODY = "body"
 SEC = "sec"
 
 
-def is_exception(gene_canditate: str, exceptions: typing.List[str], exceptions_path: str) -> bool:
+def is_exception(gene_canditate: str, exceptions: typing.Optional[typing.Collection[str]],
+                 exceptions_path: str) -> bool:
     """Indicates whether the given gene candidate matches the given exception list
 
     A candidate matches an exception if the exception is part of the candidate, and starts and end at the same place as
@@ -160,4 +162,94 @@ def get_genes(paper_file: str, gene_dict: typing.Dict[str, str], snippet_type: s
         if raw_occurrences:
             confidences[RAW] = occurrences
         output[gene] = confidences
+    return output, snippet_dict
+
+
+# --- Markdown input (SCRUM-7052) ---------------------------------------------------------------
+# The ABC converts every main PDF to Markdown (converted_merged_main), including papers with no
+# PMCID, which get_genes cannot read. In ABC Markdown, <italic> is written *text*, and gene and
+# species names are italic, so the nXML rules carry over:
+#   - a candidate is an italic span that is exactly a gene synonym (longer than one character and
+#     not an exception);
+#   - it counts only in the body, not in the introduction.
+# PDF-derived Markdown has no <body>/<sec> nesting to lean on: its sections are flat, and there can
+# be front-matter debris before the introduction (an empty heading, "Citation", "RESEARCH
+# ARTICLE"). So instead of nXML's "first <sec> of <body>", the sections up to and including the
+# one headed Introduction/Background are skipped. Without such a heading, only the first section
+# is skipped, as nXML does.
+
+# *text* but not **bold**, and not a bullet or footnote marker ("* These authors ...")
+MD_ITALIC = re.compile(r"(?<![*\w])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![*\w])")
+INTRODUCTION_HEADING = re.compile(r"^\W*(?:\d+(?:\.\d+)*\.?\s*)?(introduction|background)\b", re.IGNORECASE)
+
+
+def _md_heading_text(heading: str) -> str:
+    return heading.replace("*", "").replace("_", "").strip()
+
+
+def _md_section_texts(section) -> typing.Iterator[str]:
+    """Every text of a section that nXML's iter('italic') would see inside its <sec>."""
+    for paragraph in section.paragraphs:
+        yield paragraph.text
+    for block in section.lists:
+        yield from block.items
+    for note in section.notes:
+        yield note
+    for figure in section.figures:
+        yield from _md_figure_texts(figure)
+    for table in section.tables:
+        yield from _md_table_texts(table)
+    for subsection in section.subsections:
+        yield from _md_section_texts(subsection)
+
+
+def _md_figure_texts(figure) -> typing.Iterator[str]:
+    yield figure.caption
+    yield from figure.caption_paragraphs
+
+
+def _md_table_texts(table) -> typing.Iterator[str]:
+    yield table.caption
+    yield from table.foot_notes
+    for row in table.rows:
+        for cell in row:
+            yield cell.text
+
+
+def md_body_texts(doc) -> typing.List[str]:
+    """The texts of a parsed ABC Markdown document that count for gene candidates: the body
+    sections after the introduction, plus figure and table captions and cells."""
+    sections = list(doc.sections)
+    intro = next((i for i, s in enumerate(sections) if INTRODUCTION_HEADING.match(_md_heading_text(s.heading))),
+                 None)
+    first_counted = intro + 1 if intro is not None else 1
+    texts: typing.List[str] = []
+    for section in sections[first_counted:]:
+        texts.extend(_md_section_texts(section))
+    # PDF conversions keep figures and tables at document level, not in their section
+    for figure in doc.figures:
+        texts.extend(_md_figure_texts(figure))
+    for table in doc.tables:
+        texts.extend(_md_table_texts(table))
+    return [t for t in texts if t]
+
+
+def get_genes_from_md(doc, gene_dict: typing.Dict[str, str], exceptions_path: str):
+    """get_genes for an ABC Markdown document (agr_abc_document_parsers Document), with the
+    settings FlyBERT uses: snippet_type 'none', output_gene_occurrence True.
+
+    Returns (output, snippet_dict) like get_genes: output maps each gene id to its (empty)
+    confidences, snippet_dict maps it to every occurrence, spelled as in the paper.
+    """
+    output: typing.Dict[str, dict] = {}
+    snippet_dict: typing.Dict[str, typing.List[str]] = {}
+    for text in md_body_texts(doc):
+        for match in MD_ITALIC.finditer(text):
+            gene_canditate = match.group(1).strip()
+            if gene_canditate in gene_dict and len(gene_canditate) > 1 and not is_exception(gene_canditate,
+                                                                                            exceptions,
+                                                                                            exceptions_path):
+                gene = gene_dict[gene_canditate]
+                snippet_dict.setdefault(gene, []).append(gene_canditate)
+                output[gene] = {}
     return output, snippet_dict
