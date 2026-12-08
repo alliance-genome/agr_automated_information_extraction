@@ -67,6 +67,11 @@ CONTEXT_RE = re.compile(r'GenBank|EMBL|DDBJ|\bENA\b|accession|\bAcc\.|RefSeq|NCB
 CONTEXT_WINDOW = 150
 
 EUTILS_ELINK_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
+EUTILS_ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+# Gene IDs kept per nucleotide accession; more than one already means "several genes".
+ESEARCH_RETMAX = 20
+# Bump when the way an accession is resolved changes, so older cache entries are ignored.
+CACHE_VERSION = 2
 
 
 @dataclass
@@ -118,12 +123,17 @@ def find_accessions(text: str) -> Dict[str, AccessionHit]:
 
 @dataclass
 class NcbiAccessionResolver:
-    """Resolve accessions to NCBI Gene IDs with E-utilities elink, with an on-disk cache.
+    """Resolve accessions to NCBI Gene IDs with E-utilities, with an on-disk cache.
 
-    Each accession is sent as its own ``id`` parameter, so elink returns one
-    linkset per accession in request order (a comma-separated id list would merge
-    all links into one set). Accessions NCBI does not know come back as an empty
-    linkset and are cached as having no gene, like accessions with no gene link.
+    Protein accessions use elink protein -> gene. Each accession is sent as its own
+    ``id`` parameter, so elink returns one linkset per accession in request order (a
+    comma-separated id list would merge all links into one set). Accessions NCBI does
+    not know come back as an empty linkset and are cached as having no gene.
+
+    Nucleotide accessions use esearch on the gene database ("<acc>[nucleotide
+    accession]"), one request per accession. Since late 2026 elink nuccore -> gene
+    returns no links at all, for RefSeq and GenBank alike, although acheck still lists
+    nuccore_gene; esearch returns the same genes elink used to.
     """
     cache_path: Optional[str] = None
     batch_size: int = 50
@@ -131,8 +141,13 @@ class NcbiAccessionResolver:
     api_key: Optional[str] = field(default_factory=lambda: os.environ.get("NCBI_API_KEY"))
     timeout: float = 60.0
     retries: int = 3
+    # After this many failed requests in a row NCBI is treated as down: no more
+    # requests are made this run, so an outage fails fast instead of splitting
+    # every batch down to single accessions.
+    max_consecutive_failures: int = 3
     _cache: Dict[str, dict] = field(default_factory=dict, init=False, repr=False)
     _last_request: float = field(default=0.0, init=False, repr=False)
+    _consecutive_failures: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self):
         if self.cache_path and os.path.exists(self.cache_path):
@@ -153,13 +168,24 @@ class NcbiAccessionResolver:
 
     def _cached(self, accession: str) -> Optional[List[int]]:
         entry = self._cache.get(accession)
-        if entry is None or time.time() - entry["t"] > self.cache_ttl_days * 86400:
+        if (entry is None or entry.get("v") != CACHE_VERSION
+                or time.time() - entry["t"] > self.cache_ttl_days * 86400):
             return None
         return entry["genes"]
 
-    def resolve(self, hits: Iterable[AccessionHit]) -> Dict[str, List[int]]:
-        """Return {accession: [NCBI Gene IDs]} for every hit (empty list = no gene)."""
-        result: Dict[str, List[int]] = {}
+    @property
+    def unavailable(self) -> bool:
+        """True once NCBI has failed max_consecutive_failures requests in a row."""
+        return self._consecutive_failures >= self.max_consecutive_failures
+
+    def resolve(self, hits: Iterable[AccessionHit]) -> Dict[str, Optional[List[int]]]:
+        """Return {accession: [NCBI Gene IDs]} for every hit.
+
+        An empty list means NCBI links the accession to no gene. ``None`` means it
+        could not be resolved (request failed or NCBI unavailable); such accessions
+        are not cached, and the caller must not treat them as having no gene.
+        """
+        result: Dict[str, Optional[List[int]]] = {}
         to_fetch: Dict[str, List[str]] = {"nuccore": [], "protein": []}
         for hit in hits:
             cached = self._cached(hit.accession)
@@ -170,15 +196,18 @@ class NcbiAccessionResolver:
         for db, accessions in to_fetch.items():
             for start in range(0, len(accessions), self.batch_size):
                 batch = accessions[start:start + self.batch_size]
-                fetched = self._elink_splitting(db, batch)
+                if db == "nuccore":
+                    fetched = self._esearch_nucleotide(batch)
+                else:
+                    fetched = self._elink_splitting(db, batch)
                 now = time.time()
                 for accession in batch:
                     genes = fetched.get(accession)
                     if genes is None:
-                        # Request failed; leave uncached so the next run retries.
-                        result[accession] = []
+                        # Not resolved: leave uncached and report it as unknown, not as "no gene".
+                        result[accession] = None
                         continue
-                    self._cache[accession] = {"genes": genes, "t": now}
+                    self._cache[accession] = {"genes": genes, "t": now, "v": CACHE_VERSION}
                     result[accession] = genes
         return result
 
@@ -195,38 +224,85 @@ class NcbiAccessionResolver:
         NCBI dropped the connection ("Connection broken: InvalidChunkLength") on about
         one in six 200-accession batches, all retries included, and on none of the
         50-accession batches over the same 9,346 accessions. Splitting keeps a batch that
-        still fails from losing every accession in it.
+        still fails from losing every accession in it. Once NCBI counts as unavailable
+        (see max_consecutive_failures) nothing more is requested, so an outage does not
+        turn into ~2n requests per batch. Accessions missing from the result are unresolved.
         """
+        if self.unavailable:
+            return {}
         fetched = self._elink(db, accessions)
-        if fetched or len(accessions) == 1:
-            if not fetched:
-                logger.error("elink %s could not resolve %s", db, accessions[0])
+        if fetched is not None:
             return fetched
+        if len(accessions) == 1:
+            logger.error("elink %s could not resolve %s", db, accessions[0])
+            return {}
         middle = len(accessions) // 2
         fetched = self._elink_splitting(db, accessions[:middle])
         fetched.update(self._elink_splitting(db, accessions[middle:]))
         return fetched
 
-    def _elink(self, db: str, accessions: List[str]) -> Dict[str, List[int]]:
-        """Return {accession: [gene IDs]} for one batch; {} if the request failed."""
-        params = [("dbfrom", db), ("db", "gene"), ("idtype", "acc"), ("retmode", "json")]
+    def _esearch_nucleotide(self, accessions: List[str]) -> Dict[str, List[int]]:
+        """Return {accession: [gene IDs]} via esearch; accessions that failed are left out."""
+        fetched: Dict[str, List[int]] = {}
+        for accession in accessions:
+            if self.unavailable:
+                break
+            params = [("db", "gene"), ("term", nucleotide_esearch_term(accession)),
+                      ("retmode", "json"), ("retmax", str(ESEARCH_RETMAX))]
+            payload = self._request(EUTILS_ESEARCH_URL, params, f"esearch {accession}")
+            if payload is None:
+                continue
+            result = payload.get("esearchresult")
+            if not isinstance(result, dict) or "idlist" not in result:
+                logger.warning("esearch %s: unexpected response %s", accession, str(payload)[:200])
+                continue
+            fetched[accession] = sorted(int(gene_id) for gene_id in result["idlist"])
+        return fetched
+
+    def _request(self, url: str, params: List[tuple], what: str) -> Optional[dict]:
+        """POST ``params`` to an E-utilities endpoint; return the JSON payload, or None if it failed."""
         if self.api_key:
-            params.append(("api_key", self.api_key))
-        params.extend(("id", accession) for accession in accessions)
+            params = params + [("api_key", self.api_key)]
         for attempt in range(1, self.retries + 1):
             self._throttle()
             try:
-                response = requests.post(EUTILS_ELINK_URL, data=params, timeout=self.timeout)
+                response = requests.post(url, data=params, timeout=self.timeout)
                 response.raise_for_status()
                 # NCBI error messages can carry raw control characters.
                 payload = json.loads(re.sub(r'[\x00-\x1f]', ' ', response.text))
-                return parse_elink_linksets(accessions, payload.get("linksets", []))
+                self._consecutive_failures = 0
+                return payload
             except (requests.RequestException, ValueError) as exc:
-                logger.warning("elink %s batch of %d failed (attempt %d/%d): %s",
-                               db, len(accessions), attempt, self.retries, exc)
-                time.sleep(attempt * 2)
-        logger.warning("elink %s batch of %d failed after %d attempts", db, len(accessions), self.retries)
-        return {}
+                logger.warning("%s failed (attempt %d/%d): %s", what, attempt, self.retries, exc)
+                if attempt < self.retries:
+                    time.sleep(attempt * 2)
+        self._consecutive_failures += 1
+        logger.warning("%s failed after %d attempts", what, self.retries)
+        if self.unavailable:
+            logger.error("NCBI failed %d requests in a row; making no more requests this run",
+                         self._consecutive_failures)
+        return None
+
+    def _elink(self, db: str, accessions: List[str]) -> Optional[Dict[str, List[int]]]:
+        """Return {accession: [gene IDs]} for one batch, or None if the request failed."""
+        params = [("dbfrom", db), ("db", "gene"), ("idtype", "acc"), ("retmode", "json")]
+        params.extend(("id", accession) for accession in accessions)
+        payload = self._request(EUTILS_ELINK_URL, params, f"elink {db} batch of {len(accessions)}")
+        if payload is None:
+            return None
+        return parse_elink_linksets(accessions, payload.get("linksets", []))
+
+
+def nucleotide_esearch_term(accession: str) -> str:
+    """esearch term for a nucleotide accession.
+
+    A RefSeq accession written without its underscore ("XM683987") has a GenBank
+    shape; esearch only finds it as "XM_683987", so both forms are searched.
+    """
+    term = f"{accession}[nucleotide accession]"
+    if "_" not in accession and accession[:2] in REFSEQ_NUCLEOTIDE_PREFIXES:
+        term += f" OR {accession[:2]}_{accession[2:]}[nucleotide accession]"
+    return term
 
 
 def parse_elink_linksets(accessions: List[str], linksets: List[dict]) -> Dict[str, List[int]]:
@@ -234,18 +310,20 @@ def parse_elink_linksets(accessions: List[str], linksets: List[dict]) -> Dict[st
 
     Linksets come back in request order. A known accession echoes its versioned
     id ("NM_013646.3"), which is checked against the request; an unknown one has
-    an empty ``ids`` list and an error, and is matched by position.
+    an empty ``ids`` list and an error, and is matched by position. The check
+    ignores underscores, because a RefSeq accession written without one
+    ("XM683987") is echoed in its RefSeq form ("XM_683987.7").
     """
     result: Dict[str, List[int]] = {}
     if len(linksets) != len(accessions):
         logger.warning("elink returned %d linksets for %d accessions; matching by id only",
                        len(linksets), len(accessions))
-    requested = set(accessions)
+    requested = {accession.replace("_", ""): accession for accession in accessions}
     for position, linkset in enumerate(linksets):
         ids = linkset.get("ids") or []
         if ids:
-            accession = str(ids[0]).split(".", 1)[0]
-            if accession not in requested:
+            accession = requested.get(str(ids[0]).split(".", 1)[0].replace("_", ""))
+            if accession is None:
                 continue
         elif len(linksets) == len(accessions):
             accession = accessions[position]

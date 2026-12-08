@@ -84,10 +84,11 @@ def test_process_references_sends_one_tag_per_gene(mock_texts, mock_lookup, mock
     mock_lookup.return_value = {19883: ["MGI:104661"]}
     hits_fh = io.StringIO()
 
-    n = pipeline.process_references("MGI", ["AGRKB:1", "AGRKB:2"], "/unused", resolver,
-                                    hits_fh=hits_fh, tet_source_id=7)
+    n, incomplete = pipeline.process_references("MGI", ["AGRKB:1", "AGRKB:2"], "/unused", resolver,
+                                                hits_fh=hits_fh, tet_source_id=7)
 
     assert n == 1
+    assert incomplete == {}
     mock_lookup.assert_called_once_with({769693, 19883}, taxon_curie="NCBITaxon:10090")
     mock_send.assert_called_once()
     kwargs = mock_send.call_args.kwargs
@@ -117,9 +118,9 @@ def test_process_references_test_mode_reads_md_dir_and_sends_nothing(_lookup, mo
         def load(path):
             mock_md_cls.return_value.get_fulltext.return_value = open(path, encoding="utf-8").read()
         mock_md_cls.return_value.load_from_file.side_effect = load
-        n = pipeline.process_references("MGI", ["AGRKB:1"], str(tmp_path), resolver, test_fh=test_fh)
+        n, incomplete = pipeline.process_references("MGI", ["AGRKB:1"], str(tmp_path), resolver, test_fh=test_fh)
 
-    assert n == 1
+    assert (n, incomplete) == (1, {})
     mock_send.assert_not_called()
     assert test_fh.getvalue() == (
         "AGRKB:1\tMGI:104661\tGenBank/RefSeq accession: AK159011 (supplement), NM_013646 (main text)\n")
@@ -147,3 +148,50 @@ def test_job_queue_defaults_to_wb_fb_zfin(_jobs, _mod_abbr):
               return_value={key: [{"reference_curie": f"AGRKB:{mod}"}] for mod, key in _JOBS_BY_MOD.items()})
 def test_job_queue_explicit_mod_replaces_the_default(_jobs, _mod_abbr):
     assert pipeline.mod_curies_to_process(_job_queue_args(["sgd"])) == {"SGD": ["AGRKB:SGD"]}
+
+
+@patch.object(pipeline, "send_entity_tag_to_abc", return_value=True)
+@patch.object(pipeline, "get_alliance_genes_for_ncbi_gene_ids", return_value={19883: ["MGI:104661"]})
+@patch.object(pipeline, "read_reference_texts")
+def test_partly_unresolved_reference_is_reported_not_tagged(mock_texts, _lookup, mock_send):
+    """An unresolved accession is not "no gene": the reference is held back for a re-run."""
+    mock_texts.side_effect = lambda md_dir, curie: {
+        "AGRKB:1": [("main", "NM_013646 AF123456")],
+        "AGRKB:2": [("main", "NM_013646")],
+    }[curie]
+    resolver = MagicMock()
+    resolver.resolve.return_value = {"NM_013646": [19883], "AF123456": None}
+
+    n, incomplete = pipeline.process_references("MGI", ["AGRKB:1", "AGRKB:2"], "/unused", resolver)
+
+    assert n == 1
+    assert incomplete == {"AGRKB:1": "NCBI could not resolve AF123456"}
+    assert [c.kwargs["reference_curie"] for c in mock_send.call_args_list] == ["AGRKB:2"]
+
+
+@patch.object(pipeline, "process_references")
+@patch.object(pipeline, "download_md_files_for_references")
+@patch.object(pipeline, "get_tet_source_id", return_value=7)
+def test_process_mod_reports_failed_batches_and_stops_when_ncbi_is_down(
+        _tet, mock_download, mock_process, tmp_path):
+    mock_download.side_effect = [RuntimeError("ABC download failed"), None, None]
+    resolver = MagicMock(unavailable=False)
+
+    def process(mod_abbr, batch, *args, **kwargs):
+        resolver.unavailable = True            # NCBI goes down while processing this batch
+        return 2, {batch[0]: "NCBI could not resolve AF123456"}
+
+    mock_process.side_effect = process
+    curies = [f"AGRKB:{i}" for i in range(6)]
+
+    with patch.object(pipeline, "DOWNLOAD_DIR", str(tmp_path)):
+        incomplete = pipeline.process_mod("WB", curies, resolver, batch_size=2)
+
+    assert incomplete == {
+        "AGRKB:0": "batch failed: ABC download failed",
+        "AGRKB:1": "batch failed: ABC download failed",
+        "AGRKB:2": "NCBI could not resolve AF123456",
+        "AGRKB:4": "not processed: NCBI unavailable",
+        "AGRKB:5": "not processed: NCBI unavailable",
+    }
+    assert mock_download.call_count == 2       # the last batch is not downloaded once NCBI is down

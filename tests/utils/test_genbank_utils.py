@@ -8,6 +8,7 @@ from utils.genbank_utils import (
     NcbiAccessionResolver,
     accession_db,
     find_accessions,
+    nucleotide_esearch_term,
     parse_elink_linksets,
 )
 
@@ -81,6 +82,17 @@ def test_parse_elink_linksets_matches_by_echoed_id_and_position():
         "AK159011": [225998], "ZZ999999": [], "BX571857": [], "NM_013646": [19883]}
 
 
+def test_parse_elink_linksets_matches_refseq_written_without_underscore():
+    """Authors write "XM683987"; NCBI resolves it and echoes "XM_683987.7"."""
+    accessions = ["XM683987", "AF123456"]
+    linksets = [{"ids": ["XM_683987.7"], "linksetdbs": [{"dbto": "gene", "links": ["559181"]}]},
+                {"ids": ["AF123456.1"], "linksetdbs": [{"dbto": "gene", "links": ["769693"]}]}]
+    assert parse_elink_linksets(accessions, linksets) == {"XM683987": [559181], "AF123456": [769693]}
+    # also when the counts differ and matching is by id only
+    expected = {"XM683987": [559181], "AF123456": [769693]}
+    assert parse_elink_linksets(accessions + ["AF999999"], linksets) == expected
+
+
 def test_parse_elink_linksets_leaves_unmatched_out_when_counts_differ():
     accessions = ["AK159011", "ZZ999999"]
     linksets = [{"ids": ["AK159011.1"], "linksetdbs": [{"dbto": "gene", "links": ["225998"]}]}]
@@ -94,16 +106,24 @@ def _elink_response(linksets):
     return response
 
 
+def _esearch_response(gene_ids):
+    response = MagicMock()
+    response.text = json.dumps({"esearchresult": {"count": str(len(gene_ids)), "idlist": [str(g) for g in gene_ids]}})
+    response.raise_for_status.return_value = None
+    return response
+
+
 @patch("utils.genbank_utils.time.sleep")
 @patch("utils.genbank_utils.requests.post")
-def test_resolver_routes_by_db_sends_one_id_per_accession_and_caches(mock_post, _sleep, tmp_path):
+def test_resolver_routes_by_db_and_caches(mock_post, _sleep, tmp_path):
+    """Nucleotide accessions go to esearch (elink nuccore -> gene returns nothing); proteins to elink."""
     def fake_post(url, data, timeout):
-        params = dict((k, v) for k, v in data if k != "id")
-        ids = [v for k, v in data if k == "id"]
-        if params["dbfrom"] == "nuccore":
-            assert ids == ["NM_013646"]
-            return _elink_response([{"ids": ["NM_013646.3"], "linksetdbs": [{"dbto": "gene", "links": ["19883"]}]}])
-        assert ids == ["NP_497054"]
+        params = dict(data)
+        if url.endswith("esearch.fcgi"):
+            assert params["db"] == "gene" and params["term"] == "NM_013646[nucleotide accession]"
+            return _esearch_response([19883])
+        assert params["dbfrom"] == "protein"
+        assert [v for k, v in data if k == "id"] == ["NP_497054"]
         return _elink_response([{"ids": ["NP_497054.2"], "linksetdbs": [{"dbto": "gene", "links": ["175410"]}]}])
 
     mock_post.side_effect = fake_post
@@ -122,17 +142,42 @@ def test_resolver_routes_by_db_sends_one_id_per_accession_and_caches(mock_post, 
 
 @patch("utils.genbank_utils.time.sleep")
 @patch("utils.genbank_utils.requests.post")
-def test_resolver_does_not_cache_failed_requests(mock_post, _sleep, tmp_path):
-    import requests
-    mock_post.side_effect = requests.ConnectionError("down")
-    resolver = NcbiAccessionResolver(cache_path=str(tmp_path / "cache.json"), api_key=None, retries=2)
-    assert resolver.resolve([AccessionHit("NM_013646", "nuccore")]) == {"NM_013646": []}
-    assert resolver._cached("NM_013646") is None
+def test_resolver_esearch_keeps_several_genes_and_unknown_accessions(mock_post, _sleep):
+    gene_ids = {"AC010336": [1994, 5609, 10469], "ZZ999999": []}
+    mock_post.side_effect = lambda url, data, timeout: _esearch_response(
+        gene_ids[dict(data)["term"].split("[")[0]])
+    resolver = NcbiAccessionResolver(cache_path=None, api_key=None)
+    result = resolver.resolve([AccessionHit("AC010336", "nuccore"), AccessionHit("ZZ999999", "nuccore")])
+    assert result == {"AC010336": [1994, 5609, 10469], "ZZ999999": []}
+
+
+@patch("utils.genbank_utils.requests.post")
+def test_resolver_ignores_cache_entries_from_an_older_version(mock_post, tmp_path):
+    """Entries cached while elink nuccore -> gene returned nothing must not be trusted as "no gene"."""
+    import time
+    cache_path = tmp_path / "cache.json"
+    cache_path.write_text(json.dumps({"NM_013646": {"genes": [], "t": time.time()}}))
+    mock_post.return_value = _esearch_response([19883])
+    resolver = NcbiAccessionResolver(cache_path=str(cache_path), api_key=None)
+    assert resolver.resolve([AccessionHit("NM_013646", "nuccore")]) == {"NM_013646": [19883]}
+    mock_post.assert_called_once()
 
 
 @patch("utils.genbank_utils.time.sleep")
 @patch("utils.genbank_utils.requests.post")
-def test_resolver_splits_a_failing_batch_to_isolate_the_bad_accession(mock_post, _sleep, tmp_path):
+def test_resolver_does_not_cache_failed_requests(mock_post, _sleep, tmp_path):
+    import requests
+    mock_post.side_effect = requests.ConnectionError("down")
+    resolver = NcbiAccessionResolver(cache_path=str(tmp_path / "cache.json"), api_key=None, retries=2)
+    assert resolver.resolve([AccessionHit("NM_013646", "nuccore"),
+                             AccessionHit("NP_497054", "protein")]) == {"NM_013646": None, "NP_497054": None}
+    assert resolver._cached("NM_013646") is None
+    assert resolver._cached("NP_497054") is None
+
+
+@patch("utils.genbank_utils.time.sleep")
+@patch("utils.genbank_utils.requests.post")
+def test_resolver_splits_a_failing_elink_batch_to_isolate_the_bad_accession(mock_post, _sleep, tmp_path):
     import requests
 
     def fake_post(url, data, timeout):
@@ -144,8 +189,51 @@ def test_resolver_splits_a_failing_batch_to_isolate_the_bad_accession(mock_post,
 
     mock_post.side_effect = fake_post
     resolver = NcbiAccessionResolver(cache_path=str(tmp_path / "cache.json"), api_key=None, retries=1)
-    accessions = ["AF000001", "AF000002", "BAD00001", "AF000003"]
-    result = resolver.resolve([AccessionHit(a, "nuccore") for a in accessions])
-    assert result == {"AF000001": [1], "AF000002": [1], "BAD00001": [], "AF000003": [1]}
+    accessions = ["AAA00001", "AAA00002", "BAD00001", "AAA00003"]
+    result = resolver.resolve([AccessionHit(a, "protein") for a in accessions])
+    assert result == {"AAA00001": [1], "AAA00002": [1], "BAD00001": None, "AAA00003": [1]}
     assert resolver._cached("BAD00001") is None
-    assert resolver._cached("AF000003") == [1]
+    assert resolver._cached("AAA00003") == [1]
+
+
+@patch("utils.genbank_utils.time.sleep")
+@patch("utils.genbank_utils.requests.post")
+def test_resolver_stops_requesting_when_ncbi_is_down(mock_post, mock_sleep, tmp_path):
+    """An outage must not turn into one request per accession (esearch) or ~2n per batch (elink split)."""
+    import requests
+    mock_post.side_effect = requests.ConnectionError("down")
+    resolver = NcbiAccessionResolver(cache_path=str(tmp_path / "cache.json"), api_key=None,
+                                     retries=3, max_consecutive_failures=3, batch_size=50)
+    hits = ([AccessionHit(f"AF{i:06d}", "nuccore") for i in range(60)]
+            + [AccessionHit(f"AAA{i:05d}", "protein") for i in range(60)])
+
+    result = resolver.resolve(hits)
+
+    assert result == {h.accession: None for h in hits}
+    assert resolver.unavailable
+    assert mock_post.call_count == 3 * 3          # three failed requests, three attempts each
+    backoffs = [c.args[0] for c in mock_sleep.call_args_list if c.args[0] >= 2]   # ignore throttle sleeps
+    assert backoffs == [2, 4] * 3                 # no sleep after a request's last attempt
+
+
+@patch("utils.genbank_utils.time.sleep")
+@patch("utils.genbank_utils.requests.post")
+def test_resolver_success_resets_the_failure_count(mock_post, _sleep):
+    """Scattered failures must not add up to "NCBI is down"; only failures in a row do."""
+    import requests
+    mock_post.side_effect = [requests.ConnectionError("blip"), _esearch_response([2]),
+                             requests.ConnectionError("blip"), _esearch_response([4])]
+    resolver = NcbiAccessionResolver(cache_path=None, api_key=None, retries=1, max_consecutive_failures=2)
+    accessions = ["AF000001", "AF000002", "AF000003", "AF000004"]
+
+    result = resolver.resolve([AccessionHit(a, "nuccore") for a in accessions])
+
+    assert result == {"AF000001": None, "AF000002": [2], "AF000003": None, "AF000004": [4]}
+    assert not resolver.unavailable
+
+
+def test_nucleotide_esearch_term_also_tries_the_refseq_form():
+    assert nucleotide_esearch_term("AF123456") == "AF123456[nucleotide accession]"
+    assert nucleotide_esearch_term("NM_013646") == "NM_013646[nucleotide accession]"
+    assert nucleotide_esearch_term("XM683987") == ("XM683987[nucleotide accession] OR "
+                                                   "XM_683987[nucleotide accession]")

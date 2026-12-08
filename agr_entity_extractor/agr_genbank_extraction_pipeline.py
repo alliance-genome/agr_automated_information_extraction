@@ -15,6 +15,10 @@ never RGD or MGI per curator decision on SCRUM-6371):
 The gene extraction jobs are shared with agr_entity_extraction_pipeline_fast.py,
 which owns their status, so this pipeline never marks a job started, done or
 failed. Run it before the gene extraction pipeline, which completes the jobs.
+Because nothing re-queues a reference after that, a reference whose accessions
+could not all be resolved (NCBI down, A-team lookup or download failure) is not
+tagged at all; it is logged for a re-run with -r and the pipeline exits non-zero
+so the job runner can hold off the gene extraction pipeline.
 It sends no negative tags: a paper without accessions says nothing about genes.
 """
 import argparse
@@ -140,16 +144,10 @@ def format_note(accessions: List[str], sources: Dict[str, Set[str]]) -> str:
     return "GenBank/RefSeq accession: " + ", ".join(parts)
 
 
-def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: NcbiAccessionResolver,
-                       test_fh: Optional[TextIO] = None, hits_fh: Optional[TextIO] = None,
-                       tet_source_id: Optional[int] = None,
-                       max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT,
-                       max_genes_per_accession: int = DEFAULT_MAX_GENES_PER_ACCESSION) -> int:
-    """Extract and tag genes for references whose MD files are in ``md_dir``.
-
-    Returns the number of gene tags sent (or written, in test mode).
-    """
-    taxon = MOD_TAXON_MAPPING[mod_abbr]
+def find_reference_hits(curies: List[str], md_dir: str,
+                        max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT
+                        ) -> Dict[str, ReferenceHits]:
+    """Return {curie: ReferenceHits} for the references in ``md_dir`` that contain accessions."""
     per_reference: Dict[str, ReferenceHits] = {}
     for curie in curies:
         try:
@@ -164,22 +162,48 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
             logger.info("%s: skipping %s with %d accessions (data table)", curie, source, n_hits)
         if ref_hits.hits:
             per_reference[curie] = ref_hits
+    return per_reference
+
+
+def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: NcbiAccessionResolver,
+                       test_fh: Optional[TextIO] = None, hits_fh: Optional[TextIO] = None,
+                       tet_source_id: Optional[int] = None,
+                       max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT,
+                       max_genes_per_accession: int = DEFAULT_MAX_GENES_PER_ACCESSION
+                       ) -> Tuple[int, Dict[str, str]]:
+    """Extract and tag genes for references whose MD files are in ``md_dir``.
+
+    Returns (number of gene tags sent or written in test mode, {curie: reason} for
+    references left untagged because some of their accessions could not be resolved).
+    A partly resolved reference is not tagged at all, so re-running it with -r gives
+    its full gene list without sending any tag twice.
+    """
+    taxon = MOD_TAXON_MAPPING[mod_abbr]
+    per_reference = find_reference_hits(curies, md_dir, max_accessions_per_supplement)
     if not per_reference:
-        return 0
+        return 0, {}
 
     all_hits: Dict[str, AccessionHit] = {}
     for ref_hits in per_reference.values():
         all_hits.update(ref_hits.hits)
     accession_genes = resolver.resolve(all_hits.values())
     resolver.save_cache()
+    incomplete: Dict[str, str] = {}
+    for curie, ref_hits in per_reference.items():
+        unresolved = sorted(a for a in ref_hits.hits if accession_genes.get(a, None) is None)
+        if unresolved:
+            incomplete[curie] = "NCBI could not resolve " + ", ".join(unresolved)
 
     ncbi_gene_ids = {gene_id for genes in accession_genes.values()
-                     if 0 < len(genes) <= max_genes_per_accession for gene_id in genes}
+                     if genes and len(genes) <= max_genes_per_accession for gene_id in genes}
     ncbi_to_alliance = get_alliance_genes_for_ncbi_gene_ids(ncbi_gene_ids, taxon_curie=taxon)
 
     n_tags = 0
     data_context = default_data_context_for_mod(mod_abbr, has_entity=True)
     for curie, ref_hits in per_reference.items():
+        if curie in incomplete:
+            logger.error("%s: not tagged, %s", curie, incomplete[curie])
+            continue
         if hits_fh:
             for accession, hit in sorted(ref_hits.hits.items()):
                 ncbi_genes = accession_genes.get(accession) or []
@@ -212,35 +236,48 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
         test_fh.flush()
     if hits_fh:
         hits_fh.flush()
-    return n_tags
+    return n_tags, incomplete
 
 
 def process_mod(mod_abbr: str, curies: List[str], resolver: NcbiAccessionResolver, batch_size: int,
                 test_fh: Optional[TextIO] = None, hits_fh: Optional[TextIO] = None, md_dir: Optional[str] = None,
-                **limits) -> None:
+                **limits) -> Dict[str, str]:
+    """Process one MOD's references; return {curie: reason} for references left untagged."""
     if mod_abbr not in MOD_TAXON_MAPPING:
         logger.warning("No taxon for MOD %s; skipping %d references", mod_abbr, len(curies))
-        return
+        return {}
     tet_source_id = None
     if not test_fh:
         tet_source_id = get_tet_source_id(mod_abbreviation=mod_abbr, source_method=SOURCE_METHOD,
                                           source_description=SOURCE_DESCRIPTION)
     if md_dir:
-        n_tags = process_references(mod_abbr, curies, md_dir, resolver, test_fh, hits_fh, tet_source_id,
-                                    **limits)
+        n_tags, incomplete = process_references(mod_abbr, curies, md_dir, resolver, test_fh, hits_fh,
+                                                tet_source_id, **limits)
         logger.info("%s: %d gene tags from %d references in %s", mod_abbr, n_tags, len(curies), md_dir)
-        return
+        return incomplete
+    incomplete: Dict[str, str] = {}
     for start in range(0, len(curies), batch_size):
         batch = curies[start:start + batch_size]
+        if resolver.unavailable:
+            incomplete.update((curie, "not processed: NCBI unavailable") for curie in batch)
+            continue
         logger.info("%s: batch of %d references (%d remaining)", mod_abbr, len(batch),
                     len(curies) - start - len(batch))
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        for fname in os.listdir(DOWNLOAD_DIR):
-            os.remove(os.path.join(DOWNLOAD_DIR, fname))
-        download_md_files_for_references(batch, DOWNLOAD_DIR, mod_abbr, include_supplements=True)
-        n_tags = process_references(mod_abbr, batch, DOWNLOAD_DIR, resolver, test_fh, hits_fh, tet_source_id,
-                                    **limits)
+        try:
+            os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+            for fname in os.listdir(DOWNLOAD_DIR):
+                os.remove(os.path.join(DOWNLOAD_DIR, fname))
+            download_md_files_for_references(batch, DOWNLOAD_DIR, mod_abbr, include_supplements=True)
+            n_tags, batch_incomplete = process_references(mod_abbr, batch, DOWNLOAD_DIR, resolver, test_fh,
+                                                          hits_fh, tet_source_id, **limits)
+        except Exception as exc:
+            # The gene extraction pipeline completes these jobs next, so record the batch for a re-run.
+            logger.exception("%s: batch of %d references failed", mod_abbr, len(batch))
+            incomplete.update((curie, f"batch failed: {exc}") for curie in batch)
+            continue
+        incomplete.update(batch_incomplete)
         logger.info("%s: %d gene tags from this batch", mod_abbr, n_tags)
+    return incomplete
 
 
 def curies_in_md_dir(md_dir: str) -> List[str]:
@@ -316,15 +353,25 @@ def main():
               "max_genes_per_accession": args.max_genes_per_accession}
     test_fh = open(args.test_output, "w", encoding="utf-8") if args.test_output else None
     hits_fh = open(args.hits_output, "w", encoding="utf-8") if args.hits_output else None
+    incomplete: Dict[str, Dict[str, str]] = {}
     try:
         for mod_abbr, curies in sorted(mod_curies.items()):
             logger.info("%s: %d references", mod_abbr, len(curies))
-            process_mod(mod_abbr, curies, resolver, args.batch_size, test_fh=test_fh, hits_fh=hits_fh,
-                        md_dir=args.md_dir, **limits)
+            mod_incomplete = process_mod(mod_abbr, curies, resolver, args.batch_size, test_fh=test_fh,
+                                         hits_fh=hits_fh, md_dir=args.md_dir, **limits)
+            if mod_incomplete:
+                incomplete[mod_abbr] = mod_incomplete
     finally:
         for fh in (test_fh, hits_fh):
             if fh:
                 fh.close()
+    if incomplete:
+        for mod_abbr, refs in sorted(incomplete.items()):
+            logger.error("%s: %d references left untagged; re-run with: --mod %s -r %s", mod_abbr, len(refs),
+                         mod_abbr, ",".join(sorted(refs)))
+            for curie, reason in sorted(refs.items()):
+                logger.error("  %s: %s", curie, reason)
+        sys.exit(1)
     logger.info("Finished GenBank/RefSeq gene extraction.")
 
 
