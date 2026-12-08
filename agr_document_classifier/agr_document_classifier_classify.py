@@ -7,6 +7,7 @@ import sys
 
 import traceback
 from argparse import Namespace
+from typing import Optional
 
 import joblib
 import numpy as np
@@ -14,13 +15,15 @@ import requests.exceptions
 import scipy.sparse as sp
 from gensim.models import KeyedVectors
 
+from agr_document_classifier.confidence_settings import model_confidence_settings
+from utils.build_info import log_build_info
 from utils.abc_utils import download_md_files_for_references, send_classification_tag_to_abc, \
     get_cached_mod_abbreviation_from_id, \
     set_job_success, get_tet_source_id, set_job_started, \
     download_abc_model, set_job_failure, load_all_jobs, get_model_data, \
     set_blue_api_base_url, \
-    get_cached_mod_id_from_abbreviation, get_cached_mod_species_map, create_workflow_tag, \
-    get_current_workflow_status, get_reference_embedding, get_reference_abstract_text, \
+    get_cached_mod_id_from_abbreviation, get_cached_mod_species_map, transition_workflow_tag, \
+    get_reference_embedding, get_reference_abstract_text, \
     send_curation_status_to_abc
 from utils.abc_embeddings import (is_abc_embedding_model, get_profile, profile_pair_from_model,
                                   ABC_EMBEDDING_DIM, ABC_EMBEDDING_PROFILE, ABC_EMBEDDING_VERSION,
@@ -42,23 +45,26 @@ logger = logging.getLogger(__name__)
 FB_NO_GENETIC_DATA_TOPIC = "ATP:0000207"
 GENETIC_DATA_TOPIC = "ATP:0000402"
 
-# SCRUM-6203: an FB "no genetic data" paper only gets the "manual indexing status TBD" workflow
-# tag (ATP:0000359) -- i.e. only surfaces for manual indexing -- when the classifier's
-# positive-class confidence is at least this threshold.
-FB_NO_GENETIC_DATA_TBD_THRESHOLD = 0.5
-MANUAL_INDEXING_STATUS_TBD = "ATP:0000359"
+# SCRUM-6996: the model no longer sets the paper's manual indexing status to "TBD"
+# (ATP:0000359, added in SCRUM-6203). FlyBase finds these papers through the negated "genetic
+# data" tag, and a curator validating that tag sets "won't manually index" (SCRUM-6672).
 MANUAL_INDEXING_PROCESS = "ATP:0000273"
 
 # SCRUM-5764: ZFIN "molecular probe" papers -- references that only discuss the synthesis and
 # characterization of a probe -- are dropped from the ZFIN reference acquisition workflow. A
-# paper the abstract classifier calls positive with at least this confidence gets the molecular
-# probe topic tag, the "won't manually index" workflow tag and a "won't curate" curation status
-# on the whole paper, the last two carrying "outside of scope" as their curation tag.
-# Below the threshold nothing is written at all: Ceri chose to let borderline papers reach a
-# curator untouched, because wrongly dropping a curatable paper is the expensive mistake -- it
-# is never seen again -- whereas a probe paper that slips through costs a few seconds of triage.
+# paper the abstract classifier calls positive gets the molecular probe topic tag, the "won't
+# manually index" workflow tag and a "won't curate" curation status on the whole paper, the last
+# two carrying "outside of scope" as their curation tag. A negative gets nothing at all. The
+# model's ml_model.confidence_threshold (0.87, SCRUM-6482) makes it call positive only confident
+# papers, and its ml_model.rescale_confidence (false) keeps the model's own score on the tag,
+# as ZFIN curators have always seen it (confidence_settings.MODEL_CONFIDENCE_DEFAULTS falls back to
+# both if the row lacks them). Ceri chose to let borderline papers reach a curator untouched,
+# because wrongly dropping a curatable paper is the expensive mistake -- it is never seen again --
+# whereas a probe paper that slips through costs a few seconds of triage.
 ZFIN_MOLECULAR_PROBE_TOPIC = "ATP:0000370"
-ZFIN_MOLECULAR_PROBE_THRESHOLD = 0.87
+
+# Score from which a model with no ml_model.confidence_threshold calls a paper positive.
+DEFAULT_CONFIDENCE_THRESHOLD = 0.5
 WONT_MANUALLY_INDEX_TAG = "ATP:0000343"
 WONT_CURATE_STATUS = "ATP:0000299"
 OUTSIDE_OF_SCOPE_CURATION_TAG = "ATP:0000209"
@@ -80,7 +86,8 @@ def classify_documents(input_docs_dir: str, embedding_model_path: str = None, cl
                        embedding_model=None, classifier_model=None,
                        use_bow_features: bool = False, use_max_pooling: bool = False,
                        use_lsh_features: bool = False,
-                       include_keywords: bool = False, include_metadata: bool = False):
+                       include_keywords: bool = False, include_metadata: bool = False,
+                       confidence_threshold: Optional[float] = None, rescale_confidence: bool = True):
     if embedding_model is None:
         embedding_model = load_embedding_model(model_path=embedding_model_path)
     if classifier_model is None:
@@ -124,14 +131,17 @@ def classify_documents(input_docs_dir: str, embedding_model_path: str = None, cl
         )
         return files_loaded, np.array([]), [], valid_embeddings
     X = sp.vstack(rows, format="csr") if sparse_features else np.vstack(rows)
-    classifications, confidence_scores = predict_labels_and_confidence(classifier_model, X)
+    classifications, confidence_scores = predict_labels_and_confidence(classifier_model, X, confidence_threshold,
+                                                                       rescale_confidence)
     return files_loaded, classifications, confidence_scores, valid_embeddings
 
 
 def classify_documents_from_abc_embeddings(reference_curies, mod_abbr, classifier_model, use_bow=False,
                                            embedding_cache=None,
                                            profile_name=ABC_EMBEDDING_PROFILE,
-                                           version=ABC_EMBEDDING_VERSION):
+                                           version=ABC_EMBEDDING_VERSION,
+                                           confidence_threshold: Optional[float] = None,
+                                           rescale_confidence: bool = True):
     """Classify references from their profile's features (SCRUM-5781, SCRUM-5764).
 
     The profile decides the feature layout, so train and classify cannot disagree:
@@ -219,17 +229,38 @@ def classify_documents_from_abc_embeddings(reference_curies, mod_abbr, classifie
     if not ids_loaded:
         return ids_loaded, np.array([]), [], valid_embeddings
     X = sp.vstack(rows, format="csr") if use_bow else np.vstack(rows)
-    classifications, confidence_scores = predict_labels_and_confidence(classifier_model, X)
+    classifications, confidence_scores = predict_labels_and_confidence(classifier_model, X, confidence_threshold,
+                                                                       rescale_confidence)
     return ids_loaded, classifications, confidence_scores, valid_embeddings
 
 
-def predict_labels_and_confidence(classifier_model, X):
+def rescale_to_threshold(score: float, threshold: float) -> float:
+    """Map a positive-class score so that ``threshold`` becomes 0.5 (SCRUM-6482).
+
+    ``sigmoid(logit(score) - logit(threshold))``, written without logs so 0 and 1 need no
+    special case: 0 stays 0, 1 stays 1, ``threshold`` becomes exactly 0.5 and the order of
+    the scores is kept. With ``threshold`` 0.5 it returns ``score`` unchanged."""
+    above = score * (1 - threshold)
+    return float(above / (above + (1 - score) * threshold))
+
+
+def predict_labels_and_confidence(classifier_model, X, confidence_threshold: Optional[float] = None,
+                                  rescale_confidence: bool = True):
     """Predict labels together with a confidence score for the positive class.
 
-    ``confidence_score`` is the probability of the positive class
+    The model's score is the probability of the positive class
     (``classifier_model.classes_[1]``). The label is derived from that score
-    (``score >= 0.5`` -> positive) instead of from ``classifier_model.predict()``
-    so the two can never disagree.
+    (``score >= confidence_threshold`` -> positive) instead of from
+    ``classifier_model.predict()`` so the two can never disagree.
+
+    ``confidence_threshold`` is the model's ``ml_model.confidence_threshold``
+    (SCRUM-6482); None means 0.5. With ``rescale_confidence`` (the model's
+    ``ml_model.rescale_confidence``, true by default) the returned confidence is
+    the score rescaled so the threshold maps to 0.5 (``rescale_to_threshold``),
+    so a positive always has a confidence of at least 0.5 and the
+    LOW/MEDIUM/HIGH bands mean the same for every model. Without it the
+    confidence is the model's own score (ZFIN molecular probe: a borderline
+    positive reports 0.87, not 0.5).
 
     This matters for ``SVC(probability=True)``: its ``predict()`` uses the sign of
     the raw SVM margin while ``predict_proba()`` uses a separately fitted
@@ -248,8 +279,11 @@ def predict_labels_and_confidence(classifier_model, X):
         confidence_scores = [1 / (1 + np.exp(-decision_value))
                              for decision_value in classifier_model.decision_function(X)]
     negative_label, positive_label = classifier_model.classes_[0], classifier_model.classes_[1]
-    classifications = np.array([positive_label if score >= 0.5 else negative_label
+    threshold = DEFAULT_CONFIDENCE_THRESHOLD if confidence_threshold is None else confidence_threshold
+    classifications = np.array([positive_label if score >= threshold else negative_label
                                 for score in confidence_scores])
+    if rescale_confidence and threshold != DEFAULT_CONFIDENCE_THRESHOLD:
+        confidence_scores = [rescale_to_threshold(score, threshold) for score in confidence_scores]
     return classifications, confidence_scores
 
 
@@ -359,6 +393,7 @@ def process_job_batch(job_batch, mod_abbr, topic, tet_source_id, embedding_model
                       include_keywords=False, include_metadata=False, use_abc_embeddings=False,
                       abc_use_bow=False):
     reference_curie_job_map = {job["reference_curie"]: job for job in job_batch}
+    confidence_threshold, rescale_confidence = model_confidence_settings(mod_abbr, topic, model_meta_data)
     if use_abc_embeddings:
         # ABC-embedding models classify from the precomputed vectors directly — no
         # MD download and no BioWordVec/max/LSH blocks. The BoW block (if the model
@@ -368,7 +403,8 @@ def process_job_batch(job_batch, mod_abbr, topic, tet_source_id, embedding_model
         embedding_profile_name, embedding_version = profile_pair_from_model(model_meta_data)
         files_loaded, classifications, conf_scores, valid_embeddings = classify_documents_from_abc_embeddings(
             list(reference_curie_job_map.keys()), mod_abbr, classifier_model, use_bow=abc_use_bow,
-            profile_name=embedding_profile_name, version=embedding_version)
+            profile_name=embedding_profile_name, version=embedding_version,
+            confidence_threshold=confidence_threshold, rescale_confidence=rescale_confidence)
     else:
         prepare_classification_directory()
         download_md_files_for_references(list(reference_curie_job_map.keys()),
@@ -401,7 +437,8 @@ def process_job_batch(job_batch, mod_abbr, topic, tet_source_id, embedding_model
             use_max_pooling=use_max_pooling,
             use_lsh_features=use_lsh_features,
             include_keywords=include_keywords,
-            include_metadata=include_metadata)
+            include_metadata=include_metadata,
+            confidence_threshold=confidence_threshold, rescale_confidence=rescale_confidence)
     if test_mode:
         for file_path, classification, conf_score, valid_embedding in zip(files_loaded, classifications, conf_scores,
                                                                           valid_embeddings):
@@ -487,10 +524,8 @@ def send_no_genetic_data_tag(reference_curie, mod_abbr, species, classification,
     """Report an FB "no genetic data" classification (SCRUM-6669).
 
     A positive call ("this paper has no genetic data") is a negated "genetic data" topic tag
-    carrying the model's confidence; a negative call writes nothing. With a confidence of at
-    least FB_NO_GENETIC_DATA_TBD_THRESHOLD the paper also gets the "manual indexing status TBD"
-    workflow tag (SCRUM-6203), unless it already has a manual indexing status.
-    Returns whether the job can be marked a success.
+    carrying the model's confidence; a negative call writes nothing. No workflow tag is written
+    (SCRUM-6996). Returns whether the job can be marked a success.
     """
     if classification == 0:
         return True
@@ -506,16 +541,6 @@ def send_no_genetic_data_tag(reference_curie, mod_abbr, species, classification,
         confidence_level=confidence_level,
         tet_source_id=tet_source_id,
         ml_model_id=model_meta_data['ml_model_id'])
-    if result and conf_score is not None and conf_score >= FB_NO_GENETIC_DATA_TBD_THRESHOLD:
-        current_manual_indexing_status = get_current_workflow_status(
-            reference_curie, mod_abbr, MANUAL_INDEXING_PROCESS)
-        if current_manual_indexing_status is None:
-            create_workflow_tag(reference_curie=reference_curie, mod_abbreviation=mod_abbr,
-                                workflow_tag_atp_id=MANUAL_INDEXING_STATUS_TBD)
-        else:
-            logger.debug(f"Skipping workflow tag creation for {reference_curie}: "
-                         f"manual indexing workflow tag already exists "
-                         f"({current_manual_indexing_status})")
     return result
 
 
@@ -526,16 +551,17 @@ def drop_probe_paper_from_acquisition_workflow(reference_curie, mod_abbr, specie
 
     A confident positive gets three writes: the molecular probe topic tag, the "won't manually
     index" workflow tag, and a "won't curate" curation status on the whole paper -- the last two
-    tagged "outside of scope". Anything else (a negative, or a positive below the threshold) is
-    reported nowhere: no negated tags are wanted for this topic, and a borderline paper is left
+    tagged "outside of scope". A negative (with the model's 0.87 confidence threshold, anything
+    less confident) is reported nowhere: no negated tags are wanted for this topic, and a borderline paper is left
     in the workflow for a curator to see.
 
     Returns whether the classification job can be marked done. Only a failed topic tag write
-    blocks that: the topic tag is idempotent so it can be retried safely, whereas re-POSTing the
-    workflow tag would hit a permanent 422 duplicate and the job would never complete. A failed
+    blocks that: the topic tag is idempotent so it can be retried safely, whereas a workflow
+    transition the table refuses would fail the same way on every retry and the job would never
+    complete. A failed
     drop write is logged and leaves the paper in the ZFIN workflow, which is the safe direction.
     """
-    if classification <= 0 or conf_score is None or conf_score < ZFIN_MOLECULAR_PROBE_THRESHOLD:
+    if classification <= 0:
         logger.debug(f"{reference_curie}: not dropped from the ZFIN acquisition workflow "
                      f"(classification: {classification}, confidence_score: {conf_score})")
         return True
@@ -551,9 +577,10 @@ def drop_probe_paper_from_acquisition_workflow(reference_curie, mod_abbr, specie
         logger.error(f"{reference_curie}: molecular probe topic tag failed; leaving the "
                      f"reference in the ZFIN acquisition workflow")
         return False
-    wont_index_ok = create_workflow_tag(reference_curie=reference_curie, mod_abbreviation=mod_abbr,
-                                        workflow_tag_atp_id=WONT_MANUALLY_INDEX_TAG,
-                                        curation_tag=OUTSIDE_OF_SCOPE_CURATION_TAG)
+    wont_index_ok = transition_workflow_tag(reference_curie=reference_curie, mod_abbreviation=mod_abbr,
+                                            workflow_tag_atp_id=WONT_MANUALLY_INDEX_TAG,
+                                            workflow_process_atp_id=MANUAL_INDEXING_PROCESS,
+                                            curation_tag=OUTSIDE_OF_SCOPE_CURATION_TAG)
     wont_curate_ok = send_curation_status_to_abc(reference_curie=reference_curie,
                                                  mod_abbreviation=mod_abbr,
                                                  topic=WHOLE_PAPER_TOPIC,
@@ -681,6 +708,7 @@ def direct_classify_mode(args: Namespace):
 def main():
     args: Namespace = parse_arguments()
     configure_logging(args.log_level)
+    log_build_info()  # which commit this job runs (SCRUM-6878)
     if args.test_mode:
         direct_classify_mode(args)
     else:

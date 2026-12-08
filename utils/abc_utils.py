@@ -5,7 +5,7 @@ import os
 import time
 import urllib.request
 from argparse import Namespace
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import List, Tuple, Dict, Union, Optional
 from urllib.error import HTTPError, URLError
 
@@ -106,8 +106,11 @@ def get_curie_from_reference_id(reference_id):
         logger.error(e)
 
 
-def get_reference_date(reference_id):
-    """Get the publication date of a reference."""
+def get_reference_metadata(reference_id):
+    """Publication date, category and MOD reference types of a reference, from one GET /reference call.
+
+    Returns {"date": str or None, "category": str or None, "mod_reference_types": [(mod, type), ...]},
+    or None when the reference cannot be fetched."""
     url = f'{blue_api_base_url}/reference/{reference_id}'
     token = get_authentication_token()
     headers = generate_headers(token)
@@ -116,19 +119,28 @@ def get_reference_date(reference_id):
     request.add_header("Accept", "application/json")
     try:
         with urllib.request.urlopen(request) as response:
-            resp = response.read().decode("utf8")
-            resp_obj = json.loads(resp)
-            # Try different date fields that might be available
-            if "date_published" in resp_obj and resp_obj["date_published"]:
-                return resp_obj["date_published"]
-            elif "date_published_start" in resp_obj and resp_obj["date_published_start"]:
-                return resp_obj["date_published_start"]
-            elif "year" in resp_obj and resp_obj["year"]:
-                return f"{resp_obj['year']}-01-01"  # Use January 1st if only year is available
-            return None
-    except (HTTPError, KeyError) as e:
-        logger.debug(f"Could not get date for reference {reference_id}: {e}")
+            resp_obj = json.loads(response.read().decode("utf8"))
+    except (HTTPError, KeyError, ValueError) as e:
+        logger.debug(f"Could not get reference {reference_id}: {e}")
         return None
+    # Try different date fields that might be available
+    if resp_obj.get("date_published"):
+        date = resp_obj["date_published"]
+    elif resp_obj.get("date_published_start"):
+        date = resp_obj["date_published_start"]
+    elif resp_obj.get("year"):
+        date = f"{resp_obj['year']}-01-01"  # Use January 1st if only year is available
+    else:
+        date = None
+    mod_types = [(mrt.get("mod_abbreviation"), mrt.get("reference_type"))
+                 for mrt in resp_obj.get("mod_reference_types") or []]
+    return {"date": date, "category": resp_obj.get("category"), "mod_reference_types": mod_types}
+
+
+def get_reference_date(reference_id):
+    """Get the publication date of a reference."""
+    metadata = get_reference_metadata(reference_id)
+    return metadata["date"] if metadata else None
 
 
 def get_tet_source_id(mod_abbreviation: str, source_method: str, source_description: str):
@@ -201,24 +213,27 @@ def _read_http_error_body(exc: HTTPError) -> str:
 #     ATP:0000323 data context
 #     |-- ATP:0000324 mentioned data -> ATP:0000360 background information
 #     |                                ATP:0000405 experimental data
-#     |                                  |-- ATP:0000406 experimentally studied entity
-#     |                                  +-- ATP:0000409 supporting experimental entity
+#     |                                  |-- ATP:0000406 experimentally studied data
+#     |                                  +-- ATP:0000409 supporting experimental data
 #     +-- ATP:0000404 nomenclature error
-# ATP:0000325 "experimentally studied data", the old default, was deprecated with
-# no parent; every MOD moved off it in one cutover (SCRUM-6815).
-DATA_CONTEXT_ROOT = "ATP:0000323"
+# The terms are neutral since 2026-12 (406 and 409 were labelled "... entity"): any
+# of them goes on a topic-only, an entity or a mixed tag. ATP:0000325 "experimentally
+# studied data", the old default, was deprecated with no parent; every MOD moved off
+# it (SCRUM-6815).
 DATA_CONTEXT_EXPERIMENTAL_DATA = "ATP:0000405"
-DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY = "ATP:0000406"
+DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA = "ATP:0000406"
 
-# (topic-only tag, tag with an entity) per MOD. WB topic tags take the root and
-# its entities are experimentally studied (Ceri Van Slyke, SCRUM-5697); FB asked
-# for experimental data on everything; ZFIN for experimentally studied entities.
-# The same table as DATA_CONTEXT_DEFAULTS in the ABC (topic_entity_tag_crud), which
-# the backfill applied.
+# (topic-only tag, tag with an entity) per MOD. WB puts experimentally studied data
+# on every tag, its classifiers' topic tags included (2026-12-04); FB asked for
+# experimental data on everything; ZFIN for experimental data on topic tags and
+# experimentally studied data on entities. Entity extractors carry their value on
+# the ml_model row (ATP:0000406 for every one but the ZFIN antibody extractor's
+# ATP:0000405), which wins over this table. The same table as DATA_CONTEXT_DEFAULTS
+# in the ABC (topic_entity_tag_crud), which the backfill applied.
 DATA_CONTEXT_DEFAULTS = {
-    "WB": (DATA_CONTEXT_ROOT, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY),
+    "WB": (DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA),
     "FB": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTAL_DATA),
-    "ZFIN": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_ENTITY),
+    "ZFIN": (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTALLY_STUDIED_DATA),
 }
 DATA_CONTEXT_DEFAULT_OTHER_MODS = (DATA_CONTEXT_EXPERIMENTAL_DATA, DATA_CONTEXT_EXPERIMENTAL_DATA)
 
@@ -489,23 +504,30 @@ def get_current_workflow_status(reference_curie: str, mod_abbreviation: str, wor
         return None
 
 
-def create_workflow_tag(reference_curie: str, mod_abbreviation: str, workflow_tag_atp_id: str,
-                        curation_tag: Optional[str] = None):
-    url = f'{blue_api_base_url}/workflow_tag/'
+def transition_workflow_tag(reference_curie: str, mod_abbreviation: str, workflow_tag_atp_id: str,
+                            workflow_process_atp_id: str, curation_tag: Optional[str] = None):
+    """Move the reference's tag in a workflow process to ``workflow_tag_atp_id`` with an automated
+    transition (SCRUM-6845): the ABC checks it against its transition table, starting the process
+    from the process term when the paper has no tag in it yet. A paper already in that state is
+    left alone, so a re-run is a no-op. ``curation_tag`` (the ATP term saying *why*, e.g. "outside
+    of scope", ATP:0000209) is set on the tag when given."""
+    if get_current_workflow_status(reference_curie, mod_abbreviation, workflow_process_atp_id) \
+            == workflow_tag_atp_id:
+        logger.debug(f"{reference_curie}: already at {workflow_tag_atp_id} for {mod_abbreviation}; nothing to do")
+        return True
+    url = f'{blue_api_base_url}/workflow_tag/transition_to_workflow_status'
     token = get_authentication_token()
     headers = generate_headers(token)
     payload = {
-        "reference_curie": reference_curie,
+        "curie_or_reference_id": reference_curie,
         "mod_abbreviation": mod_abbreviation,
-        "workflow_tag_id": workflow_tag_atp_id,
+        "new_workflow_tag_atp_id": workflow_tag_atp_id,
+        "transition_type": "automated",
     }
-    # The ATP term saying *why* the tag was applied (e.g. "outside of scope",
-    # ATP:0000209). Left out of the payload entirely when absent, so callers that
-    # do not use it keep posting exactly what they posted before.
     if curation_tag is not None:
         payload["curation_tag"] = curation_tag
-    workflow_data = json.dumps(payload).encode('utf-8')
-    request = urllib.request.Request(url=url, data=workflow_data, method='POST', headers=headers)
+    request = urllib.request.Request(url=url, data=json.dumps(payload).encode('utf-8'), method='POST',
+                                     headers=headers)
     request.add_header("Content-type", "application/json")
     request.add_header("Accept", "application/json")
     attempts = 0
@@ -513,28 +535,23 @@ def create_workflow_tag(reference_curie: str, mod_abbreviation: str, workflow_ta
         attempts += 1
         try:
             urllib.request.urlopen(request)
-            logger.debug("Successfully created workflow tag")
+            logger.debug(f"{reference_curie}: moved to {workflow_tag_atp_id} for {mod_abbreviation}")
             return True
         except HTTPError as e:
             if 400 <= e.code < 500:
+                # a transition the table does not allow, or a bad reference/mod: deterministic, so
+                # not retried
                 body = _read_http_error_body(e)
-                # 422 = this exact (reference, mod, tag) row already exists. The tag is present
-                # as intended, so a re-run over an already-tagged reference is a no-op rather
-                # than a failure. Every other client error is deterministic: do not retry.
-                if e.code == 422 and "already exist" in body:
-                    logger.debug(f"{reference_curie}: workflow tag {workflow_tag_atp_id} "
-                                 f"already exists; nothing to do")
-                    return True
-                logger.error(f"{reference_curie}: HTTP {e.code} creating workflow tag "
+                logger.error(f"{reference_curie}: HTTP {e.code} moving to workflow tag "
                              f"{workflow_tag_atp_id} for {mod_abbreviation}; not retrying: {body}")
                 return False
-            logger.warning(f"Error creating workflow tag for: {reference_curie}, {mod_abbreviation}, "
+            logger.warning(f"Error moving workflow tag for: {reference_curie}, {mod_abbreviation}, "
                            f"{workflow_tag_atp_id}: {e}")
             time.sleep(attempts)
         except Exception as e:
-            logger.error(f"Error attempt {attempts} creating workflow tag for: {reference_curie}, "
+            logger.error(f"Error attempt {attempts} moving workflow tag for: {reference_curie}, "
                          f"{mod_abbreviation}, {workflow_tag_atp_id}: {e}")
-    logger.error(f"Error creating workflow tag after 3 attempts: {reference_curie}, {mod_abbreviation}, "
+    logger.error(f"Error moving workflow tag after 3 attempts: {reference_curie}, {mod_abbreviation}, "
                  f"{workflow_tag_atp_id}")
     return False
 
@@ -1206,6 +1223,12 @@ def upload_ml_model(task_type: str, mod_abbreviation: str, model_path, stats: di
     # uploads leave these columns NULL.
     if embedding_recipe:
         metadata.update(embedding_recipe)
+    # SCRUM-6482: the score from which the classifier calls a paper positive (unset means 0.5), and
+    # whether the tags get the score rescaled so it maps to 0.5 (the ABC's default) or the model's own.
+    if stats.get("confidence_threshold") is not None:
+        metadata["confidence_threshold"] = stats["confidence_threshold"]
+    if stats.get("rescale_confidence") is False:
+        metadata["rescale_confidence"] = False
 
     model_dir = os.path.dirname(model_path)
     if topic is None:
@@ -1431,6 +1454,10 @@ def load_all_jobs(job_label: str, args: Namespace) -> Dict[Tuple[str, str], List
     limit = 1000
     offset = 0
     jobs_already_added = set()
+    # ABC matches job_label as a substring, so "_extraction_job" also returns jobs that
+    # ABC runs itself and that have no topic, such as email_extraction_job (thousands per run).
+    # Count them instead of logging each one.
+    skipped_by_job_name: Counter = Counter()
     logger.info("Loading jobs from ABC ...")
 
     while all_jobs := get_jobs_batch(job_label=job_label, limit=limit, offset=offset, args=args):
@@ -1439,12 +1466,16 @@ def load_all_jobs(job_label: str, args: Namespace) -> Dict[Tuple[str, str], List
             topic = job["topic_id"]
             mod_id = job["mod_id"]
             if topic is None or mod_id is None:
-                logger.warning(f"Skipping job with missing topic_id or mod_id: {job}")
+                skipped_by_job_name[job.get("job_name")] += 1
                 continue
             if (mod_id, topic, reference_id) not in jobs_already_added:
                 mod_datatype_jobs[(mod_id, topic)].append(job)
                 jobs_already_added.add((mod_id, topic, reference_id))
         offset += limit
 
+    if skipped_by_job_name:
+        by_name = sorted(skipped_by_job_name.items(), key=lambda item: str(item[0]))
+        counts = ", ".join(f"{name}={count}" for name, count in by_name)
+        logger.info(f"Skipped {sum(skipped_by_job_name.values())} jobs without topic_id or mod_id: {counts}")
     logger.info("Finished loading jobs to classify from ABC ...")
     return mod_datatype_jobs
