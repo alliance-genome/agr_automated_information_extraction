@@ -1,7 +1,8 @@
 """Associate genes with references through GenBank/RefSeq accessions (SCRUM-6371).
 
-MOD-agnostic pipeline for references that carry a gene "entity extraction needed"
-job:
+Pipeline for references that carry a gene "entity extraction needed" job, run
+for WB, FB and ZFIN by default (DEFAULT_MODS; SGD on request with --mod SGD,
+never RGD or MGI per curator decision on SCRUM-6371):
 
 1. Find GenBank and RefSeq accessions in the main text and each supplement
    (utils.genbank_utils.find_accessions).
@@ -56,6 +57,9 @@ DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT = 500
 # An accession linked to several genes is a clone, contig or chromosome rather
 # than a gene's own sequence.
 DEFAULT_MAX_GENES_PER_ACCESSION = 1
+# MODs processed when --mod is not given. Curators asked for WB, FB and ZFIN;
+# SGD can opt in with --mod SGD; RGD and MGI do not want these tags.
+DEFAULT_MODS = ("WB", "FB", "ZFIN")
 
 
 @dataclass
@@ -247,7 +251,8 @@ def curies_in_md_dir(md_dir: str) -> List[str]:
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Associate genes with references via GenBank/RefSeq accessions")
     parser.add_argument("-m", "--mod", action="append",
-                        help="Only process these MOD abbreviations (e.g. WB, ZFIN). Repeatable.")
+                        help="Process these MOD abbreviations instead of the default "
+                             f"({', '.join(DEFAULT_MODS)}). Repeatable.")
     parser.add_argument("-r", "--reference-curie", action="append",
                         help="Process these references instead of the job queue (needs exactly one --mod). "
                              "Repeatable or comma-separated.")
@@ -270,23 +275,24 @@ def parse_arguments() -> argparse.Namespace:
 
 
 def mod_curies_to_process(args: argparse.Namespace) -> Dict[str, List[str]]:
-    wanted_mods = {m.upper() for m in args.mod} if args.mod else None
+    explicit_mods = {m.upper() for m in args.mod} if args.mod else set()
     if args.reference_curie or args.md_dir:
-        if not wanted_mods or len(wanted_mods) != 1:
+        if len(explicit_mods) != 1:
             raise SystemExit("--reference-curie and --md-dir need exactly one --mod")
-        mod_abbr = next(iter(wanted_mods))
+        mod_abbr = next(iter(explicit_mods))
         if args.reference_curie:
             curies = [c.strip() for value in args.reference_curie for c in value.split(",") if c.strip()]
         else:
             curies = curies_in_md_dir(args.md_dir)
         return {mod_abbr: curies}
 
+    wanted_mods = explicit_mods or set(DEFAULT_MODS)
     mod_curies: Dict[str, List[str]] = defaultdict(list)
     for (mod_id, topic), jobs in load_all_jobs(JOB_LABEL, args=None).items():
         if topic != GENE_TOPIC:
             continue
         mod_abbr = get_cached_mod_abbreviation_from_id(mod_id).upper()
-        if wanted_mods and mod_abbr not in wanted_mods:
+        if mod_abbr not in wanted_mods:
             continue
         mod_curies[mod_abbr].extend(job["reference_curie"] for job in jobs)
     return {mod_abbr: sorted(set(curies)) for mod_abbr, curies in mod_curies.items()}

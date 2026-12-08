@@ -123,3 +123,27 @@ def test_process_references_test_mode_reads_md_dir_and_sends_nothing(_lookup, mo
     mock_send.assert_not_called()
     assert test_fh.getvalue() == (
         "AGRKB:1\tMGI:104661\tGenBank/RefSeq accession: AK159011 (supplement), NM_013646 (main text)\n")
+
+
+_JOBS_BY_MOD = {mod: (i, "ATP:0000005") for i, mod in enumerate(["WB", "FB", "ZFIN", "SGD", "RGD", "MGI"], start=1)}
+
+
+def _job_queue_args(mods=None):
+    return MagicMock(mod=mods, reference_curie=None, md_dir=None)
+
+
+@patch.object(pipeline, "get_cached_mod_abbreviation_from_id",
+              side_effect=lambda mod_id: {i: m for m, (i, _) in _JOBS_BY_MOD.items()}[mod_id])
+@patch.object(pipeline, "load_all_jobs",
+              return_value={key: [{"reference_curie": f"AGRKB:{mod}"}] for mod, key in _JOBS_BY_MOD.items()})
+def test_job_queue_defaults_to_wb_fb_zfin(_jobs, _mod_abbr):
+    """Curators asked for WB, FB and ZFIN only: no RGD, MGI or (unrequested) SGD tags."""
+    assert sorted(pipeline.mod_curies_to_process(_job_queue_args())) == ["FB", "WB", "ZFIN"]
+
+
+@patch.object(pipeline, "get_cached_mod_abbreviation_from_id",
+              side_effect=lambda mod_id: {i: m for m, (i, _) in _JOBS_BY_MOD.items()}[mod_id])
+@patch.object(pipeline, "load_all_jobs",
+              return_value={key: [{"reference_curie": f"AGRKB:{mod}"}] for mod, key in _JOBS_BY_MOD.items()})
+def test_job_queue_explicit_mod_replaces_the_default(_jobs, _mod_abbr):
+    assert pipeline.mod_curies_to_process(_job_queue_args(["sgd"])) == {"SGD": ["AGRKB:SGD"]}
