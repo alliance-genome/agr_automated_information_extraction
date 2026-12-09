@@ -28,7 +28,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from retry import retry
-from gene_finding import deep_learning
+from gene_finding import deep_learning, md_fallback
 from utils.abc_utils import load_all_jobs, get_tet_source_id, \
     set_job_started, set_job_success, send_entity_tag_to_abc, \
     set_job_failure, set_blue_api_base_url, default_data_context_for_mod
@@ -220,15 +220,6 @@ def get_data_from_alliance_db():
     return all_jobs, ref_to_pmc
 
 
-def removeFiles(pmcid: str):
-    """Removes the downloaded XML for a paper."""
-    f = f"{config_parser.get('PATHS', 'xml')}/{pmcid}.nxml"
-    try:
-        os.remove(f)
-    except FileNotFoundError:
-        pass
-
-
 def main():  # noqa C901
     # Configure logging FIRST, before anything else can install handlers.
     # force=True wins over any prior basicConfig() call from imported modules.
@@ -254,6 +245,8 @@ def main():  # noqa C901
 
     counters = {
         "jobs_loaded": 0, "no_pmcid": 0, "xml_fetch_failed": 0,
+        # SCRUM-7052: no-PMCID papers read from Markdown, and why the others could not be
+        "md_fallback": 0, md_fallback.NO_MD: 0, md_fallback.UNREADABLE_MD: 0, md_fallback.FEW_ITALICS: 0,
         "no_candidates": 0, "no_nxml": 0,
         "matches_high": 0, "matches_medium": 0, "matches_low": 0,
         "tet_upload_failed": 0, "job_status_set_failed": 0,
@@ -296,32 +289,46 @@ def main():  # noqa C901
             logger.error(f"Problem setting to job started {job}!!!")
             counters["job_status_set_failed"] += 1
         ref_id = job['reference_id']
-        if ref_id not in ref_to_pmc:
-            logger.info(f"job failed NO PMCID for reference: {ref_id} and job: {job['reference_workflow_tag_id']}")
-            counters["no_pmcid"] += 1
-            if not set_job_failure(job):
-                logger.error(f"Problem setting to job failed {job}!!!")
-                counters["job_status_set_failed"] += 1
-            continue
-        pmcid = ref_to_pmc[ref_id]
-        logger.debug(f"pmcid -> {pmcid} job_id-> {job['reference_workflow_tag_id']} ref_id -> {ref_id}")
-
         job_start = time.monotonic()
-        try:
-            xml_path = fetch_pmc_xml(pmcid)
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"efetch failed for pmcid={pmcid} after retries: {e}")
-            counters["xml_fetch_failed"] += 1
-            if not set_job_failure(job):
-                logger.error(f"Problem setting to job failure {job}!!!")
-                counters["job_status_set_failed"] += 1
-            continue
+        abstract = None
+        if ref_id in ref_to_pmc:
+            pmcid = ref_to_pmc[ref_id]
+            label = f"pmcid={pmcid}"
+            logger.debug(f"pmcid -> {pmcid} job_id-> {job['reference_workflow_tag_id']} ref_id -> {ref_id}")
+            try:
+                paper_path = fetch_pmc_xml(pmcid)
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"efetch failed for pmcid={pmcid} after retries: {e}")
+                counters["xml_fetch_failed"] += 1
+                if not set_job_failure(job):
+                    logger.error(f"Problem setting to job failure {job}!!!")
+                    counters["job_status_set_failed"] += 1
+                continue
+        else:
+            # SCRUM-7052: no PMCID, so no nXML: read the ABC's Markdown of the main PDF instead.
+            md_paper, reason = md_fallback.markdown_for_reference(
+                str(ref_id), config_parser.get('PATHS', 'xml'), args.mod_abbreviation)
+            if md_paper is None:
+                logger.info(f"job failed NO PMCID for reference: {ref_id} and job: "
+                            f"{job['reference_workflow_tag_id']} (Markdown: {reason})")
+                counters["no_pmcid"] += 1
+                counters[reason] += 1
+                if not set_job_failure(job):
+                    logger.error(f"Problem setting to job failed {job}!!!")
+                    counters["job_status_set_failed"] += 1
+                continue
+            counters["md_fallback"] += 1
+            label = f"markdown ref={ref_id}"
+            paper_path = md_paper.path
+            abstract = md_paper.abstract
+            logger.info(f"No PMCID for reference {ref_id}: reading its Markdown "
+                        f"({md_paper.italics_per_1000_words:.1f} italics per 1,000 words)")
 
         try:
             results, status = deep_learning.get_genes_with_dl(
-                xml_path,
-                gene_dict, fbid_to_symbol, EXCEPTIONS_PATH)
-            logger.info(f"pmcid={pmcid}: {len(results)} genes scored in "
+                paper_path,
+                gene_dict, fbid_to_symbol, EXCEPTIONS_PATH, abstract=abstract)
+            logger.info(f"{label}: {len(results)} genes scored in "
                         f"{time.monotonic() - job_start:.1f}s (download and model)")
             if results:
                 okay = True
@@ -364,7 +371,7 @@ def main():  # noqa C901
                     except Exception:
                         okay = False
                         counters["tet_upload_failed"] += 1
-                        logger.exception(f"Problem sending entity tag to abc for pmcid={pmcid} ref={ref_id}")
+                        logger.exception(f"Problem sending entity tag to abc for {label} ref={ref_id}")
                 if okay:
                     logger.info("Finished successfully but with results :-)")
                     if not set_job_success(job):
@@ -389,14 +396,14 @@ def main():  # noqa C901
                         counters["job_status_set_failed"] += 1
                 else:
                     counters["no_nxml"] += 1
-                    logger.info(f"job failed NO nxml for pmcid={pmcid}")
+                    logger.info(f"job failed NO readable paper for {label}")
                     if not set_job_failure(job):
                         logger.error(f"Problem setting to job failure {job}!!!")
                         counters["job_status_set_failed"] += 1
             if config_parser.getboolean('PARAMETERS', 'remove_files'):
-                removeFiles(pmcid)
+                md_fallback.remove_file(paper_path)
         except Exception:
-            logger.exception(f"job failed during deep_learning for pmcid={pmcid} ref={ref_id}")
+            logger.exception(f"job failed during deep_learning for {label} ref={ref_id}")
             if not set_job_failure(job):
                 logger.error(f"Problem setting to job failure {job}!!!")
                 counters["job_status_set_failed"] += 1

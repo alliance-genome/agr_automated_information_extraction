@@ -234,6 +234,21 @@ def md_body_texts(doc) -> typing.List[str]:
     return [t for t in texts if t]
 
 
+def md_italic_density(doc) -> float:
+    """Italic spans per 1,000 words in the texts get_genes_from_md reads.
+
+    A PDF conversion that lost its italics still parses, but gives FlyBERT almost no gene
+    candidates, so its "no genes" would be wrong. The density tells such a paper apart from
+    one that keeps its italics (SCRUM-7052).
+    """
+    texts = md_body_texts(doc)
+    words = sum(len(text.split()) for text in texts)
+    if not words:
+        return 0.0
+    italics = sum(len(MD_ITALIC.findall(text)) for text in texts)
+    return 1000.0 * italics / words
+
+
 def get_genes_from_md(doc, gene_dict: typing.Dict[str, str], exceptions_path: str):
     """get_genes for an ABC Markdown document (agr_abc_document_parsers Document), with the
     settings FlyBERT uses: snippet_type 'none', output_gene_occurrence True.
