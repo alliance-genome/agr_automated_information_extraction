@@ -136,12 +136,12 @@ def test_a_soft_hyphen_does_not_hide_a_gene_name(exceptions_path):
 
         ## Results
 
-        Loss of *Dcp-­1* in the wing, and of *dp­p* (a line-break hyphen).
+        Loss of *Dcp-\u00ad1* in the wing, and of *dp\u00adp* (a line-break hyphen).
         """, exceptions_path)
     assert candidates == {"FBgn0010501": ["Dcp-1"], "FBgn0000490": ["dpp"]}
 
 
-NXML =b"""<?xml version="1.0"?>
+NXML = b"""<?xml version="1.0"?>
 <article xmlns:xlink="http://www.w3.org/1999/xlink">
   <front><article-meta>
     <title-group><article-title>Signalling</article-title></title-group>
