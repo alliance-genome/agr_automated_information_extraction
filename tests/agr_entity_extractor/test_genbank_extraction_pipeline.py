@@ -75,7 +75,7 @@ def _write(path, text):
 @patch.object(pipeline, "get_alliance_genes_for_ncbi_gene_ids")
 @patch.object(pipeline, "read_reference_texts")
 def test_process_references_sends_one_tag_per_gene(mock_texts, mock_lookup, mock_send):
-    mock_texts.side_effect = lambda md_dir, curie: {
+    mock_texts.side_effect = lambda md_dir, curie, include_supplements=True: {
         "AGRKB:1": [("main", "GenBank AF123456"), ("supp_1", "NM_013646 AK159011")],
         "AGRKB:2": [("main", "no accessions here")],
     }[curie]
@@ -155,7 +155,7 @@ def test_job_queue_explicit_mod_replaces_the_default(_jobs, _mod_abbr):
 @patch.object(pipeline, "read_reference_texts")
 def test_partly_unresolved_reference_is_reported_not_tagged(mock_texts, _lookup, mock_send):
     """An unresolved accession is not "no gene": the reference is held back for a re-run."""
-    mock_texts.side_effect = lambda md_dir, curie: {
+    mock_texts.side_effect = lambda md_dir, curie, include_supplements=True: {
         "AGRKB:1": [("main", "NM_013646 AF123456")],
         "AGRKB:2": [("main", "NM_013646")],
     }[curie]
@@ -195,3 +195,25 @@ def test_process_mod_reports_failed_batches_and_stops_when_ncbi_is_down(
         "AGRKB:5": "not processed: NCBI unavailable",
     }
     assert mock_download.call_count == 2       # the last batch is not downloaded once NCBI is down
+
+
+def test_read_reference_texts_can_skip_supplements(tmp_path):
+    _write(tmp_path / "AGRKB_1.md", "main")
+    _write(tmp_path / "AGRKB_1.supp_1.md", "supplement")
+    with patch.object(pipeline, "_md_fulltext", side_effect=lambda path: open(path, encoding="utf-8").read()):
+        assert pipeline.read_reference_texts(str(tmp_path), "AGRKB:1") == [("main", "main"),
+                                                                           ("supp_1", "supplement")]
+        assert pipeline.read_reference_texts(str(tmp_path), "AGRKB:1", include_supplements=False) == [
+            ("main", "main")]
+
+
+@patch.object(pipeline, "process_references", return_value=(0, {}))
+@patch.object(pipeline, "download_md_files_for_references")
+@patch.object(pipeline, "get_tet_source_id", return_value=7)
+def test_process_mod_reads_main_text_only_for_sgd(_tet, mock_download, mock_process, tmp_path):
+    """SGD curators want genes from the main paper only, not from supplements."""
+    with patch.object(pipeline, "DOWNLOAD_DIR", str(tmp_path)):
+        for mod_abbr, expected in (("SGD", False), ("WB", True)):
+            pipeline.process_mod(mod_abbr, ["AGRKB:1"], MagicMock(unavailable=False), batch_size=10)
+            assert mock_download.call_args.kwargs["include_supplements"] is expected
+            assert mock_process.call_args.kwargs["include_supplements"] is expected

@@ -5,7 +5,7 @@ for WB, FB, ZFIN and SGD by default (DEFAULT_MODS; never RGD or MGI per
 curator decision on SCRUM-6371):
 
 1. Find GenBank and RefSeq accessions in the main text and each supplement
-   (utils.genbank_utils.find_accessions).
+   (utils.genbank_utils.find_accessions); main text only for MAIN_TEXT_ONLY_MODS.
 2. Link each accession to NCBI Gene IDs with NCBI E-utilities, cached on disk.
 3. Map the NCBI Gene IDs to the job MOD's Alliance genes through the A-team
    NCBI_Gene cross-references.
@@ -64,6 +64,8 @@ DEFAULT_MAX_GENES_PER_ACCESSION = 1
 # MODs processed when --mod is not given. Curators asked for WB, FB, ZFIN and
 # SGD; RGD and MGI do not want these tags.
 DEFAULT_MODS = ("WB", "FB", "ZFIN", "SGD")
+# MODs whose curators want genes from the main paper only, not supplements.
+MAIN_TEXT_ONLY_MODS = frozenset({"SGD"})
 
 
 @dataclass
@@ -74,17 +76,20 @@ class ReferenceHits:
     skipped_supplements: List[Tuple[str, int]] = field(default_factory=list)
 
 
-def read_reference_texts(md_dir: str, curie: str) -> List[Tuple[str, str]]:
+def read_reference_texts(md_dir: str, curie: str, include_supplements: bool = True) -> List[Tuple[str, str]]:
     """Return [(source, text)] for a reference's main MD and each supplement MD in ``md_dir``.
 
     ``source`` is "main" or "supp_<N>". Supplements are read one by one so that a hit
     can be traced to its file and a large data table can be skipped on its own.
+    With ``include_supplements=False`` only the main MD is returned.
     """
     base = curie.replace(":", "_")
     texts: List[Tuple[str, str]] = []
     main_path = os.path.join(md_dir, f"{base}.md")
     if os.path.exists(main_path):
         texts.append((MAIN_SOURCE, _md_fulltext(main_path)))
+    if not include_supplements:
+        return texts
     supp_prefix = f"{base}.supp_"
     for fname in sorted(os.listdir(md_dir)):
         if fname.startswith(supp_prefix) and fname.endswith(".md"):
@@ -145,13 +150,13 @@ def format_note(accessions: List[str], sources: Dict[str, Set[str]]) -> str:
 
 
 def find_reference_hits(curies: List[str], md_dir: str,
-                        max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT
-                        ) -> Dict[str, ReferenceHits]:
+                        max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT,
+                        include_supplements: bool = True) -> Dict[str, ReferenceHits]:
     """Return {curie: ReferenceHits} for the references in ``md_dir`` that contain accessions."""
     per_reference: Dict[str, ReferenceHits] = {}
     for curie in curies:
         try:
-            texts = read_reference_texts(md_dir, curie)
+            texts = read_reference_texts(md_dir, curie, include_supplements)
         except Exception as exc:
             logger.warning("%s: could not read MD files: %s", curie, exc)
             continue
@@ -169,8 +174,8 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
                        test_fh: Optional[TextIO] = None, hits_fh: Optional[TextIO] = None,
                        tet_source_id: Optional[int] = None,
                        max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT,
-                       max_genes_per_accession: int = DEFAULT_MAX_GENES_PER_ACCESSION
-                       ) -> Tuple[int, Dict[str, str]]:
+                       max_genes_per_accession: int = DEFAULT_MAX_GENES_PER_ACCESSION,
+                       include_supplements: bool = True) -> Tuple[int, Dict[str, str]]:
     """Extract and tag genes for references whose MD files are in ``md_dir``.
 
     Returns (number of gene tags sent or written in test mode, {curie: reason} for
@@ -179,7 +184,7 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
     its full gene list without sending any tag twice.
     """
     taxon = MOD_TAXON_MAPPING[mod_abbr]
-    per_reference = find_reference_hits(curies, md_dir, max_accessions_per_supplement)
+    per_reference = find_reference_hits(curies, md_dir, max_accessions_per_supplement, include_supplements)
     if not per_reference:
         return 0, {}
 
@@ -250,9 +255,13 @@ def process_mod(mod_abbr: str, curies: List[str], resolver: NcbiAccessionResolve
     if not test_fh:
         tet_source_id = get_tet_source_id(mod_abbreviation=mod_abbr, source_method=SOURCE_METHOD,
                                           source_description=SOURCE_DESCRIPTION)
+    include_supplements = mod_abbr not in MAIN_TEXT_ONLY_MODS
+    if not include_supplements:
+        logger.info("%s: main text only, supplements are not read", mod_abbr)
     if md_dir:
         n_tags, incomplete = process_references(mod_abbr, curies, md_dir, resolver, test_fh, hits_fh,
-                                                tet_source_id, **limits)
+                                                tet_source_id, include_supplements=include_supplements,
+                                                **limits)
         logger.info("%s: %d gene tags from %d references in %s", mod_abbr, n_tags, len(curies), md_dir)
         return incomplete
     incomplete: Dict[str, str] = {}
@@ -267,9 +276,11 @@ def process_mod(mod_abbr: str, curies: List[str], resolver: NcbiAccessionResolve
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
             for fname in os.listdir(DOWNLOAD_DIR):
                 os.remove(os.path.join(DOWNLOAD_DIR, fname))
-            download_md_files_for_references(batch, DOWNLOAD_DIR, mod_abbr, include_supplements=True)
+            download_md_files_for_references(batch, DOWNLOAD_DIR, mod_abbr,
+                                             include_supplements=include_supplements)
             n_tags, batch_incomplete = process_references(mod_abbr, batch, DOWNLOAD_DIR, resolver, test_fh,
-                                                          hits_fh, tet_source_id, **limits)
+                                                          hits_fh, tet_source_id,
+                                                          include_supplements=include_supplements, **limits)
         except Exception as exc:
             # The gene extraction pipeline completes these jobs next, so record the batch for a re-run.
             logger.exception("%s: batch of %d references failed", mod_abbr, len(batch))
