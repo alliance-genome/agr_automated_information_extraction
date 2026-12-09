@@ -22,7 +22,8 @@ import os
 import sys
 import pubmed_parser as pp
 import typing
-from .get_genes import get_genes
+from .get_genes import get_genes, get_genes_from_md
+from utils.md_utils import AllianceMarkdown
 
 
 logger = logging.getLogger(__name__)
@@ -50,14 +51,30 @@ def get_gene(fbrf, candidates, fbid_to_symbol):
     return out
 
 
-def get_genes_with_dl(paper_file: str, gene_dict: typing.Dict[str, str],
-                      fbid_to_symbol: typing.Dict[str, str], exceptions_path: str):
-    if os.path.isfile(paper_file) and paper_file.endswith("nxml"):
-        # get text
+def _read_paper(paper_file: str, gene_dict: typing.Dict[str, str], exceptions_path: str,
+                abstract: typing.Optional[str]):
+    """The abstract and the gene candidates of a PMC nXML or ABC Markdown (.md) paper, or None
+    for any other file. A Markdown paper uses its own abstract, or the one passed in (the ABC
+    reference's abstract) when the conversion found none."""
+    if paper_file.endswith("nxml"):
         pubmed_dict = pp.parse_pubmed_xml(paper_file)  # dictionary output
-        abstract = pubmed_dict["abstract"]  # abstract
         _, candidates = get_genes(paper_file, gene_dict, 'none', True,
                                   False, False, False, exceptions_path)
+        return pubmed_dict["abstract"], candidates
+    if paper_file.endswith(".md"):
+        paper = AllianceMarkdown()
+        paper.load_from_file(paper_file)
+        _, candidates = get_genes_from_md(paper.doc, gene_dict, exceptions_path)
+        return (paper.get_abstract() or abstract or ""), candidates
+    return None
+
+
+def get_genes_with_dl(paper_file: str, gene_dict: typing.Dict[str, str],
+                      fbid_to_symbol: typing.Dict[str, str], exceptions_path: str,
+                      abstract: typing.Optional[str] = None):
+    paper = _read_paper(paper_file, gene_dict, exceptions_path, abstract) if os.path.isfile(paper_file) else None
+    if paper is not None:
+        abstract, candidates = paper
         if not candidates:
             logger.info(f"no italic gene candidates found in body of {paper_file}")
         else:
@@ -73,8 +90,8 @@ def get_genes_with_dl(paper_file: str, gene_dict: typing.Dict[str, str],
         else:
             return results, 0  # No genes found.
     else:
-        logger.error("File does not exist or is not an nxml file: %s", paper_file)
-        print("File does not exist or is not an nxml file: " + paper_file, file=sys.stderr)
+        logger.error("File does not exist or is not an nxml or md file: %s", paper_file)
+        print("File does not exist or is not an nxml or md file: " + paper_file, file=sys.stderr)
         return {}, -1  # No nxml error
 
 
