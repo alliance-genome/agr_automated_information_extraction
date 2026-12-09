@@ -137,9 +137,9 @@ def _job_queue_args(mods=None):
               side_effect=lambda mod_id: {i: m for m, (i, _) in _JOBS_BY_MOD.items()}[mod_id])
 @patch.object(pipeline, "load_all_jobs",
               return_value={key: [{"reference_curie": f"AGRKB:{mod}"}] for mod, key in _JOBS_BY_MOD.items()})
-def test_job_queue_defaults_to_wb_fb_zfin(_jobs, _mod_abbr):
-    """Curators asked for WB, FB and ZFIN only: no RGD, MGI or (unrequested) SGD tags."""
-    assert sorted(pipeline.mod_curies_to_process(_job_queue_args())) == ["FB", "WB", "ZFIN"]
+def test_job_queue_defaults_to_wb_fb_zfin_sgd(_jobs, _mod_abbr):
+    """Curators asked for WB, FB, ZFIN and SGD only: no RGD or MGI tags."""
+    assert sorted(pipeline.mod_curies_to_process(_job_queue_args())) == ["FB", "SGD", "WB", "ZFIN"]
 
 
 @patch.object(pipeline, "get_cached_mod_abbreviation_from_id",
@@ -147,7 +147,7 @@ def test_job_queue_defaults_to_wb_fb_zfin(_jobs, _mod_abbr):
 @patch.object(pipeline, "load_all_jobs",
               return_value={key: [{"reference_curie": f"AGRKB:{mod}"}] for mod, key in _JOBS_BY_MOD.items()})
 def test_job_queue_explicit_mod_replaces_the_default(_jobs, _mod_abbr):
-    assert pipeline.mod_curies_to_process(_job_queue_args(["sgd"])) == {"SGD": ["AGRKB:SGD"]}
+    assert pipeline.mod_curies_to_process(_job_queue_args(["zfin"])) == {"ZFIN": ["AGRKB:ZFIN"]}
 
 
 @patch.object(pipeline, "send_entity_tag_to_abc", return_value=True)

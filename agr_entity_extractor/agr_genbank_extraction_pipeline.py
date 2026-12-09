@@ -1,8 +1,8 @@
 """Associate genes with references through GenBank/RefSeq accessions (SCRUM-6371).
 
 Pipeline for references that carry a gene "entity extraction needed" job, run
-for WB, FB and ZFIN by default (DEFAULT_MODS; SGD on request with --mod SGD,
-never RGD or MGI per curator decision on SCRUM-6371):
+for WB, FB, ZFIN and SGD by default (DEFAULT_MODS; never RGD or MGI per
+curator decision on SCRUM-6371):
 
 1. Find GenBank and RefSeq accessions in the main text and each supplement
    (utils.genbank_utils.find_accessions).
@@ -61,9 +61,9 @@ DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT = 500
 # An accession linked to several genes is a clone, contig or chromosome rather
 # than a gene's own sequence.
 DEFAULT_MAX_GENES_PER_ACCESSION = 1
-# MODs processed when --mod is not given. Curators asked for WB, FB and ZFIN;
-# SGD can opt in with --mod SGD; RGD and MGI do not want these tags.
-DEFAULT_MODS = ("WB", "FB", "ZFIN")
+# MODs processed when --mod is not given. Curators asked for WB, FB, ZFIN and
+# SGD; RGD and MGI do not want these tags.
+DEFAULT_MODS = ("WB", "FB", "ZFIN", "SGD")
 
 
 @dataclass
