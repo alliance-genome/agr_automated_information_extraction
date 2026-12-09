@@ -180,6 +180,7 @@ def get_genes(paper_file: str, gene_dict: typing.Dict[str, str], snippet_type: s
 
 # *text* but not **bold**, and not a bullet or footnote marker ("* These authors ...")
 MD_ITALIC = re.compile(r"(?<![*\w])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![*\w])")
+SOFT_HYPHEN = "­"
 INTRODUCTION_HEADING = re.compile(r"^\W*(?:\d+(?:\.\d+)*\.?\s*)?(introduction|background)\b", re.IGNORECASE)
 
 
@@ -231,7 +232,9 @@ def md_body_texts(doc) -> typing.List[str]:
         texts.extend(_md_figure_texts(figure))
     for table in doc.tables:
         texts.extend(_md_table_texts(table))
-    return [t for t in texts if t]
+    # PDFX v2 can leave a soft hyphen after a real one ("Dcp-­1"); it is invisible in the PDF,
+    # but would stop the gene name matching the dictionary
+    return [t.replace(SOFT_HYPHEN, "") for t in texts if t]
 
 
 def md_italic_density(doc) -> float:

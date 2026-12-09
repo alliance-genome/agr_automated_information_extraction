@@ -14,6 +14,7 @@ GENE_DICT = {
     "Tango14": "FBgn0035107",
     "ab-1": "FBgn9999999",  # contains the exception "ab"
     "w": "FBgn0003996",  # one letter: never a candidate
+    "Dcp-1": "FBgn0010501",
 }
 
 
@@ -124,7 +125,23 @@ def test_a_numbered_background_heading_is_the_introduction(exceptions_path):
     assert candidates == {"FBgn0004644": ["hh"]}
 
 
-NXML = b"""<?xml version="1.0"?>
+def test_a_soft_hyphen_does_not_hide_a_gene_name(exceptions_path):
+    # PDFX v2 output, e.g. AGRKB:101000001314867: a soft hyphen (U+00AD) after the real one
+    candidates = _candidates("""\
+        # Title
+
+        ## Introduction
+
+        Caspases.
+
+        ## Results
+
+        Loss of *Dcp-­1* in the wing, and of *dp­p* (a line-break hyphen).
+        """, exceptions_path)
+    assert candidates == {"FBgn0010501": ["Dcp-1"], "FBgn0000490": ["dpp"]}
+
+
+NXML =b"""<?xml version="1.0"?>
 <article xmlns:xlink="http://www.w3.org/1999/xlink">
   <front><article-meta>
     <title-group><article-title>Signalling</article-title></title-group>
