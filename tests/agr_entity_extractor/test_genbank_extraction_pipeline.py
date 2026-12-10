@@ -105,6 +105,27 @@ def test_process_references_sends_one_tag_per_gene(mock_texts, mock_lookup, mock
     assert rows[2][7] == "MGI:104661"
 
 
+@patch.object(pipeline, "send_entity_tag_to_abc", side_effect=lambda **kw: kw["entity"] != "MGI:99999")
+@patch.object(pipeline, "get_alliance_genes_for_ncbi_gene_ids",
+              return_value={19883: ["MGI:104661"], 11111: ["MGI:99999"]})
+@patch.object(pipeline, "read_reference_texts")
+def test_failed_tag_send_is_reported_for_a_re_run(mock_texts, _lookup, mock_send):
+    """A tag the ABC refuses must not vanish: the reference is listed so main() exits 1."""
+    mock_texts.side_effect = lambda md_dir, curie, include_supplements=True: {
+        "AGRKB:1": [("main", "NM_013646 and NM_000001")],
+        "AGRKB:2": [("main", "NM_013646")],
+    }[curie]
+    resolver = MagicMock()
+    resolver.resolve.return_value = {"NM_013646": [19883], "NM_000001": [11111]}
+
+    n, incomplete = pipeline.process_references("MGI", ["AGRKB:1", "AGRKB:2"], "/unused", resolver,
+                                                tet_source_id=7)
+
+    assert n == 2                      # MGI:104661 on both references
+    assert incomplete == {"AGRKB:1": "failed to send tags for MGI:99999"}
+    assert mock_send.call_count == 3
+
+
 @patch.object(pipeline, "send_entity_tag_to_abc")
 @patch.object(pipeline, "get_alliance_genes_for_ncbi_gene_ids", return_value={19883: ["MGI:104661"]})
 def test_process_references_test_mode_reads_md_dir_and_sends_nothing(_lookup, mock_send, tmp_path):

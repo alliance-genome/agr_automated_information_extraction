@@ -179,9 +179,10 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
     """Extract and tag genes for references whose MD files are in ``md_dir``.
 
     Returns (number of gene tags sent or written in test mode, {curie: reason} for
-    references left untagged because some of their accessions could not be resolved).
-    A partly resolved reference is not tagged at all, so re-running it with -r gives
-    its full gene list without sending any tag twice.
+    references to re-run). A reference is listed when some of its accessions could not
+    be resolved, in which case it is not tagged at all, or when the ABC refused or
+    failed to store one of its tags. Re-running it with -r is safe: the ABC treats a
+    tag that already exists, with the same note, as a duplicate.
     """
     taxon = MOD_TAXON_MAPPING[mod_abbr]
     per_reference = find_reference_hits(curies, md_dir, max_accessions_per_supplement, include_supplements)
@@ -217,6 +218,7 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
                     curie, ",".join(sorted(ref_hits.sources[accession])), accession, hit.db, str(hit.count),
                     str(int(hit.has_context)), ",".join(map(str, ncbi_genes)), ",".join(alliance)]) + "\n")
         gene_accessions = assign_genes(ref_hits, accession_genes, ncbi_to_alliance, max_genes_per_accession)
+        failed_genes: List[str] = []
         for gene_curie, accessions in sorted(gene_accessions.items()):
             note = format_note(accessions, ref_hits.sources)
             if test_fh:
@@ -234,7 +236,13 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
                 data_context=data_context,
                 note=note,
             )
-            n_tags += int(bool(ok))
+            if ok:
+                n_tags += 1
+            else:
+                failed_genes.append(gene_curie)
+        if failed_genes:
+            incomplete[curie] = "failed to send tags for " + ", ".join(failed_genes)
+            logger.error("%s: %s", curie, incomplete[curie])
         logger.info("%s: %d accessions, %d genes %s", curie, len(ref_hits.hits), len(gene_accessions),
                     sorted(gene_accessions))
     if test_fh:
@@ -247,7 +255,7 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
 def process_mod(mod_abbr: str, curies: List[str], resolver: NcbiAccessionResolver, batch_size: int,
                 test_fh: Optional[TextIO] = None, hits_fh: Optional[TextIO] = None, md_dir: Optional[str] = None,
                 **limits) -> Dict[str, str]:
-    """Process one MOD's references; return {curie: reason} for references left untagged."""
+    """Process one MOD's references; return {curie: reason} for references to re-run."""
     if mod_abbr not in MOD_TAXON_MAPPING:
         logger.warning("No taxon for MOD %s; skipping %d references", mod_abbr, len(curies))
         return {}
@@ -378,7 +386,7 @@ def main():
                 fh.close()
     if incomplete:
         for mod_abbr, refs in sorted(incomplete.items()):
-            logger.error("%s: %d references left untagged; re-run with: --mod %s -r %s", mod_abbr, len(refs),
+            logger.error("%s: %d references not fully tagged; re-run with: --mod %s -r %s", mod_abbr, len(refs),
                          mod_abbr, ",".join(sorted(refs)))
             for curie, reason in sorted(refs.items()):
                 logger.error("  %s: %s", curie, reason)
