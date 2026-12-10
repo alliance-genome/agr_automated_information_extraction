@@ -125,6 +125,20 @@ def test_a_numbered_background_heading_is_the_introduction(exceptions_path):
     assert candidates == {"FBgn0004644": ["hh"]}
 
 
+def test_a_paper_with_no_section_headings_is_read_whole(exceptions_path):
+    """A short paper with no section headings (e.g. Doklady Biochemistry and Biophysics) comes out
+    as one section headed by its title; skipping it as the introduction would leave nothing."""
+    candidates = _candidates("""\
+        # Impact of interactions between insulators
+
+        ## Impact of interactions between insulators
+
+        Flies carrying *dpp* and *wg* mutations were crossed, and *dpp* expression was scored in the
+        wing disc of every larva examined in this short report.
+        """, exceptions_path)
+    assert candidates == {"FBgn0000490": ["dpp", "dpp"], "FBgn0284084": ["wg"]}
+
+
 def test_a_soft_hyphen_does_not_hide_a_gene_name(exceptions_path):
     # PDFX v2 output, e.g. AGRKB:101000001314867: a soft hyphen (U+00AD) after the real one
     candidates = _candidates("""\

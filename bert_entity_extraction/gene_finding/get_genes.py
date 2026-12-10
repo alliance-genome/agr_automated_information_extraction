@@ -180,7 +180,7 @@ def get_genes(paper_file: str, gene_dict: typing.Dict[str, str], snippet_type: s
 
 # *text* but not **bold**, and not a bullet or footnote marker ("* These authors ...")
 MD_ITALIC = re.compile(r"(?<![*\w])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![*\w])")
-SOFT_HYPHEN = "­"
+SOFT_HYPHEN = "\u00ad"
 INTRODUCTION_HEADING = re.compile(r"^\W*(?:\d+(?:\.\d+)*\.?\s*)?(introduction|background)\b", re.IGNORECASE)
 
 
@@ -217,9 +217,22 @@ def _md_table_texts(table) -> typing.Iterator[str]:
             yield cell.text
 
 
+# When the sections left after skipping the introduction hold less than this share of the
+# paper's section text, they are not its body: a short paper with no section headings comes out
+# as one section (headed by its title), and skipping that as the introduction leaves nothing
+# (SCRUM-7052: 12 FB papers, mostly Doklady Biochemistry and Biophysics, kept 0-2% of their
+# text and failed the italic gate). An introduction is a small part of a paper with headings.
+MIN_BODY_SHARE = 0.1
+
+
+def _words(texts: typing.List[str]) -> int:
+    return sum(len(text.split()) for text in texts if text)
+
+
 def md_body_texts(doc) -> typing.List[str]:
     """The texts of a parsed ABC Markdown document that count for gene candidates: the body
-    sections after the introduction, plus figure and table captions and cells."""
+    sections after the introduction, plus figure and table captions and cells. When that leaves
+    less than MIN_BODY_SHARE of the section text, every section counts."""
     sections = list(doc.sections)
     intro = next((i for i, s in enumerate(sections) if INTRODUCTION_HEADING.match(_md_heading_text(s.heading))),
                  None)
@@ -227,12 +240,15 @@ def md_body_texts(doc) -> typing.List[str]:
     texts: typing.List[str] = []
     for section in sections[first_counted:]:
         texts.extend(_md_section_texts(section))
+    all_section_texts = [text for section in sections for text in _md_section_texts(section)]
+    if _words(texts) < MIN_BODY_SHARE * _words(all_section_texts):
+        texts = all_section_texts
     # PDF conversions keep figures and tables at document level, not in their section
     for figure in doc.figures:
         texts.extend(_md_figure_texts(figure))
     for table in doc.tables:
         texts.extend(_md_table_texts(table))
-    # PDFX v2 can leave a soft hyphen after a real one ("Dcp-­1"); it is invisible in the PDF,
+    # PDFX v2 can leave a soft hyphen after a real one ("Dcp-\u00ad1"); it is invisible in the PDF,
     # but would stop the gene name matching the dictionary
     return [t.replace(SOFT_HYPHEN, "") for t in texts if t]
 
@@ -250,6 +266,18 @@ def md_italic_density(doc) -> float:
         return 0.0
     italics = sum(len(MD_ITALIC.findall(text)) for text in texts)
     return 1000.0 * italics / words
+
+
+def md_document_italics(doc) -> int:
+    """Italic spans in the whole document: every section (the introduction included), figure
+    and table. A conversion that kept its italics has them in titles, species names and
+    references even when the body names few genes; one that lost them has next to none."""
+    texts = [text for section in doc.sections for text in _md_section_texts(section)]
+    for figure in doc.figures:
+        texts.extend(_md_figure_texts(figure))
+    for table in doc.tables:
+        texts.extend(_md_table_texts(table))
+    return sum(len(MD_ITALIC.findall(text)) for text in texts if text)
 
 
 def get_genes_from_md(doc, gene_dict: typing.Dict[str, str], exceptions_path: str):
