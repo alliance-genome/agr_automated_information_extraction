@@ -18,7 +18,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set
 
 import requests
 
@@ -154,6 +154,12 @@ class NcbiAccessionResolver:
     cache_path: Optional[str] = None
     batch_size: int = 50
     cache_ttl_days: int = 90
+    # NCBI answered but its reply cannot be matched to the accession (esearch without
+    # an idlist, elink echoing an id that is neither form of the request, e.g. a
+    # replaced accession). Retrying would give the same answer every run and hold
+    # the reference back for good, so it counts as "no gene" and is retried after
+    # this many days.
+    unmatched_ttl_days: int = 7
     api_key: Optional[str] = field(default_factory=lambda: os.environ.get("NCBI_API_KEY"))
     timeout: float = 60.0
     retries: int = 3
@@ -164,6 +170,7 @@ class NcbiAccessionResolver:
     _cache: Dict[str, dict] = field(default_factory=dict, init=False, repr=False)
     _last_request: float = field(default=0.0, init=False, repr=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False)
+    _unmatched: Set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self):
         if self.cache_path and os.path.exists(self.cache_path):
@@ -185,7 +192,7 @@ class NcbiAccessionResolver:
     def _cached(self, accession: str) -> Optional[List[int]]:
         entry = self._cache.get(accession)
         if (entry is None or entry.get("v") != CACHE_VERSION
-                or time.time() - entry["t"] > self.cache_ttl_days * 86400):
+                or time.time() - entry["t"] > entry.get("ttl_days", self.cache_ttl_days) * 86400):
             return None
         return entry["genes"]
 
@@ -197,9 +204,11 @@ class NcbiAccessionResolver:
     def resolve(self, hits: Iterable[AccessionHit]) -> Dict[str, Optional[List[int]]]:
         """Return {accession: [NCBI Gene IDs]} for every hit.
 
-        An empty list means NCBI links the accession to no gene. ``None`` means it
-        could not be resolved (request failed or NCBI unavailable); such accessions
-        are not cached, and the caller must not treat them as having no gene.
+        An empty list means NCBI links the accession to no gene, or answered with a
+        reply that cannot be matched to it (cached for unmatched_ttl_days only).
+        ``None`` means it could not be resolved (request failed or NCBI unavailable);
+        such accessions are not cached, and the caller must not treat them as having
+        no gene.
         """
         result: Dict[str, Optional[List[int]]] = {}
         to_fetch: Dict[str, List[str]] = {"nuccore": [], "protein": []}
@@ -219,11 +228,18 @@ class NcbiAccessionResolver:
                 now = time.time()
                 for accession in batch:
                     genes = fetched.get(accession)
+                    entry = {"genes": genes, "t": now, "v": CACHE_VERSION}
+                    if genes is None and accession in self._unmatched:
+                        self._unmatched.discard(accession)
+                        logger.warning("NCBI gave no usable answer for %s; treating it as having no gene "
+                                       "for %d days", accession, self.unmatched_ttl_days)
+                        genes = entry["genes"] = []
+                        entry["ttl_days"] = self.unmatched_ttl_days
                     if genes is None:
                         # Not resolved: leave uncached and report it as unknown, not as "no gene".
                         result[accession] = None
                         continue
-                    self._cache[accession] = {"genes": genes, "t": now, "v": CACHE_VERSION}
+                    self._cache[accession] = entry
                     result[accession] = genes
         return result
 
@@ -271,6 +287,7 @@ class NcbiAccessionResolver:
             result = payload.get("esearchresult")
             if not isinstance(result, dict) or "idlist" not in result:
                 logger.warning("esearch %s: unexpected response %s", accession, str(payload)[:200])
+                self._unmatched.add(accession)
                 continue
             fetched[accession] = sorted(int(gene_id) for gene_id in result["idlist"])
         return fetched
@@ -306,7 +323,9 @@ class NcbiAccessionResolver:
         payload = self._request(EUTILS_ELINK_URL, params, f"elink {db} batch of {len(accessions)}")
         if payload is None:
             return None
-        return parse_elink_linksets(accessions, payload.get("linksets", []))
+        fetched = parse_elink_linksets(accessions, payload.get("linksets", []))
+        self._unmatched.update(a for a in accessions if a not in fetched)
+        return fetched
 
 
 def nucleotide_esearch_term(accession: str) -> str:
@@ -351,6 +370,6 @@ def parse_elink_linksets(accessions: List[str], linksets: List[dict]) -> Dict[st
                 genes.extend(int(gene_id) for gene_id in linksetdb.get("links") or [])
         result[accession] = sorted(set(genes))
     # When the linksets cannot be lined up with the request, accessions that were
-    # not matched by id are left out, so the caller retries them instead of
-    # caching them as having no gene.
+    # not matched by id are left out; the resolver caches them as having no gene
+    # for unmatched_ttl_days only, so they are retried later.
     return result

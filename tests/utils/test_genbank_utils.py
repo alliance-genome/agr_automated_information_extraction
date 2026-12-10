@@ -182,6 +182,32 @@ def test_resolver_does_not_cache_failed_requests(mock_post, _sleep, tmp_path):
 
 @patch("utils.genbank_utils.time.sleep")
 @patch("utils.genbank_utils.requests.post")
+def test_resolver_caches_unmatchable_answers_as_no_gene_for_a_short_time(mock_post, _sleep, tmp_path):
+    """NCBI answered, but not usably: retrying every run would hold the reference back for good."""
+    import time
+
+    def fake_post(url, data, timeout):
+        if url.endswith("esearch.fcgi"):
+            response = MagicMock()
+            response.text = json.dumps({"esearchresult": {"ERROR": "Invalid query"}})   # no idlist
+            return response
+        # elink echoes a replaced accession that matches neither form of the request
+        return _elink_response([{"ids": ["NP_999999.1"], "linksetdbs": [{"dbto": "gene", "links": ["1"]}]}])
+
+    mock_post.side_effect = fake_post
+    resolver = NcbiAccessionResolver(cache_path=str(tmp_path / "cache.json"), api_key=None)
+    hits = [AccessionHit("AF123456", "nuccore"), AccessionHit("NP_497054", "protein")]
+    assert resolver.resolve(hits) == {"AF123456": [], "NP_497054": []}
+    assert not resolver.unavailable
+    assert resolver._cached("AF123456") == [] and resolver._cached("NP_497054") == []
+    assert resolver._cache["AF123456"]["ttl_days"] == resolver.unmatched_ttl_days == 7
+
+    resolver._cache["AF123456"]["t"] = time.time() - 8 * 86400     # older than 7 days: asked again
+    assert resolver._cached("AF123456") is None
+
+
+@patch("utils.genbank_utils.time.sleep")
+@patch("utils.genbank_utils.requests.post")
 def test_resolver_splits_a_failing_elink_batch_to_isolate_the_bad_accession(mock_post, _sleep, tmp_path):
     import requests
 
