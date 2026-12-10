@@ -220,6 +220,25 @@ def get_data_from_alliance_db():
     return all_jobs, ref_to_pmc
 
 
+def record_no_gene_data(job, ref_id, species, tet_source_id, counters):
+    """The paper has no gene data: send the negated topic tag ("no gene data") and mark the
+    gene extraction job successful."""
+    stat = send_entity_tag_to_abc(
+        reference_curie=str(ref_id),
+        species=species,
+        data_novelty='ATP:0000335',
+        data_context=DATA_CONTEXT_TOPIC_TAG,
+        topic=job['topic_id'],
+        tet_source_id=tet_source_id,
+        negated=True)
+    if not stat:
+        logger.error(f"PROBLEM sending negated job data {job}!!!")
+    logger.info(f"Job finished BUT No data. reference_curie={ref_id}")
+    if not set_job_success(job):
+        logger.error(f"Problem setting to job success {job}!!!")
+        counters["job_status_set_failed"] += 1
+
+
 def main():  # noqa C901
     # Configure logging FIRST, before anything else can install handlers.
     # force=True wins over any prior basicConfig() call from imported modules.
@@ -308,6 +327,14 @@ def main():  # noqa C901
             # SCRUM-7052: no PMCID, so no nXML: read the ABC's Markdown of the main PDF instead.
             md_paper, reason = md_fallback.markdown_for_reference(
                 str(ref_id), config_parser.get('PATHS', 'xml'), args.mod_abbreviation)
+            if md_paper is None and reason == md_fallback.FEW_ITALICS:
+                # SCRUM-7052: the paper has (next to) no italics, so FlyBERT has no gene names to
+                # read: no gene data, as for a paper with no gene candidates, not a failure.
+                logger.info(f"No PMCID for reference {ref_id} and its Markdown has too few italics: "
+                            f"no gene data")
+                counters[reason] += 1
+                record_no_gene_data(job, ref_id, species, tet_source_id, counters)
+                continue
             if md_paper is None:
                 logger.info(f"job failed NO PMCID for reference: {ref_id} and job: "
                             f"{job['reference_workflow_tag_id']} (Markdown: {reason})")
@@ -380,20 +407,7 @@ def main():  # noqa C901
             else:
                 if status == 0:
                     counters["no_candidates"] += 1
-                    stat = send_entity_tag_to_abc(
-                        reference_curie=str(ref_id),
-                        species=species,
-                        data_novelty='ATP:0000335',
-                        data_context=DATA_CONTEXT_TOPIC_TAG,
-                        topic=job['topic_id'],
-                        tet_source_id=tet_source_id,
-                        negated=True)
-                    if not stat:
-                        logger.error(f"PROBLEM sending negated job data {job}!!!")
-                    logger.info(f"Job finished BUT No data. reference_curie={ref_id}")
-                    if not set_job_success(job):
-                        logger.error(f"Problem setting to job success {job}!!!")
-                        counters["job_status_set_failed"] += 1
+                    record_no_gene_data(job, ref_id, species, tet_source_id, counters)
                 else:
                     counters["no_nxml"] += 1
                     logger.info(f"job failed NO readable paper for {label}")

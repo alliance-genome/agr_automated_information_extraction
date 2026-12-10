@@ -4,8 +4,10 @@ FlyBERT reads the PMC nXML. A paper with no PMCID has none, and its job used to 
 about 1,000 FlyBase papers are stuck that way. Those papers have the ABC's Markdown of their main
 PDF (converted_merged_main), which keeps gene names in italics, so FlyBERT reads that instead.
 
-A PDF conversion that lost its italics gives almost no gene candidates, and a "no genes" answer
-from it would be wrong, so such a paper still fails, as before, rather than being tagged.
+A paper whose Markdown has (next to) no italics gives FlyBERT no gene names to read. FlyBase
+treats it as having no gene data, like a paper with no gene candidates (2026-12-10): the job
+records "no gene data" and succeeds. A paper with no Markdown, or one that cannot be read, still
+fails, so it can be retried once it has a conversion.
 FlyBase asked for the tags from Markdown to look the same as the ones from nXML: same source,
 no marking.
 """
