@@ -83,6 +83,41 @@ def test_markdown_that_lost_its_italics_is_not_used_and_removed(abc):
     assert os.listdir(abc["dir"]) == []
 
 
+def _few_body_italics(document_italics):
+    """A paper whose body names no genes in italics (density 0), with this many italic spans in
+    its introduction (species names and the like)."""
+    species = " ".join(["*Drosophila melanogaster*"] * document_italics)
+    body = " ".join(["Larvae were reared on standard food and weighed every day."] * 60)
+    return f"""\
+    # A paper
+
+    ## Abstract
+
+    An ecotoxicology study.
+
+    ## Introduction
+
+    {species}
+
+    ## Results
+
+    {body}
+    """
+
+
+def test_markdown_with_italics_outside_the_body_is_used(abc):
+    """SCRUM-7052: the conversion kept its italics (10 or more in the document); the body just names
+    few genes. FlyBERT reads it, and finding no genes is then a real answer."""
+    abc["markdown"] = _few_body_italics(10)
+    paper, reason = md_fallback.markdown_for_reference(CURIE, abc["dir"], "FB")
+    assert reason is None and paper.italics_per_1000_words == 0.0
+
+
+def test_markdown_with_too_few_italics_anywhere_is_not_used(abc):
+    abc["markdown"] = _few_body_italics(9)
+    assert md_fallback.markdown_for_reference(CURIE, abc["dir"], "FB") == (None, md_fallback.FEW_ITALICS)
+
+
 def test_markdown_with_its_own_abstract_is_used(abc):
     abc["markdown"] = WITH_ITALICS
     paper, reason = md_fallback.markdown_for_reference(CURIE, abc["dir"], "FB")

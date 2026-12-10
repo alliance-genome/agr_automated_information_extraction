@@ -16,7 +16,7 @@ import typing
 from utils.abc_utils import _try_download_main_md, get_reference_title_and_abstract
 from utils.md_utils import AllianceMarkdown
 
-from .get_genes import md_italic_density
+from .get_genes import md_document_italics, md_italic_density
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 # 92%), against 50% for all 41; a higher bar keeps fewer papers for little gain (>= 8: 24 papers,
 # 69%). To be checked again on PDFX v2 output.
 MIN_ITALICS_PER_1000_WORDS = 2.0
+# ... unless the whole document has at least this many italic spans: then the conversion kept its
+# italics and the body just names few genes (ecotoxicology, biomechanics, methods papers). Of the
+# 36 FB papers that failed the density gate on 2026-12-09, 10 kept their italics this way; of the
+# old conversions that lost them (TEI, PDFX v1), only 5 of 144 reach it (SCRUM-7052).
+MIN_DOCUMENT_ITALICS = 10
 
 # reasons a paper has no Markdown FlyBERT can use
 NO_MD = "no_md"
@@ -55,14 +60,16 @@ def markdown_for_reference(reference_curie: str, output_dir: str, mod_abbreviati
         paper = AllianceMarkdown()
         paper.load_from_file(path)
         density = md_italic_density(paper.doc)
+        document_italics = md_document_italics(paper.doc)
         has_abstract = bool(paper.get_abstract())
     except Exception:
         logger.exception(f"Cannot read the Markdown of {reference_curie}")
         remove_file(path)
         return None, UNREADABLE_MD
-    if density < MIN_ITALICS_PER_1000_WORDS:
-        logger.info(f"Markdown of {reference_curie} has {density:.1f} italics per 1,000 words, "
-                    f"below {MIN_ITALICS_PER_1000_WORDS:g}: not used")
+    if density < MIN_ITALICS_PER_1000_WORDS and document_italics < MIN_DOCUMENT_ITALICS:
+        logger.info(f"Markdown of {reference_curie} has {density:.1f} italics per 1,000 words of body "
+                    f"and {document_italics} in all, below {MIN_ITALICS_PER_1000_WORDS:g} and "
+                    f"{MIN_DOCUMENT_ITALICS}: not used")
         remove_file(path)
         return None, FEW_ITALICS
     abstract = None
