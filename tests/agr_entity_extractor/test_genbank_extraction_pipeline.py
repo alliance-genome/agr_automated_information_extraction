@@ -1,5 +1,8 @@
 import io
+import sys
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from agr_entity_extractor import agr_genbank_extraction_pipeline as pipeline
 from agr_entity_extractor.agr_genbank_extraction_pipeline import (
@@ -140,6 +143,25 @@ def test_references_without_main_markdown_are_reported_for_a_re_run(mock_send, t
     assert incomplete == {"AGRKB:2": "no main Markdown", "AGRKB:3": "no main Markdown"}
     resolver.resolve.assert_not_called()
     mock_send.assert_not_called()
+
+
+def _run_main(monkeypatch, incomplete):
+    monkeypatch.setattr(sys, "argv", ["prog"])
+    monkeypatch.setattr(pipeline, "mod_curies_to_process", lambda args: {"FB": sorted(incomplete)})
+    monkeypatch.setattr(pipeline, "NcbiAccessionResolver", MagicMock())
+    monkeypatch.setattr(pipeline, "process_mod", lambda *args, **kwargs: dict(incomplete))
+    pipeline.main()
+
+
+def test_main_exits_0_when_only_markdown_is_missing(monkeypatch):
+    """Conversion lagging behind new jobs is routine, so it must not raise a cron failure alert."""
+    _run_main(monkeypatch, {"AGRKB:1": pipeline.NO_MAIN_MARKDOWN, "AGRKB:2": pipeline.NO_MAIN_MARKDOWN})
+
+
+def test_main_exits_1_on_a_real_failure(monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        _run_main(monkeypatch, {"AGRKB:1": pipeline.NO_MAIN_MARKDOWN, "AGRKB:2": "NCBI could not resolve X1"})
+    assert exc.value.code == 1
 
 
 @patch.object(pipeline, "send_entity_tag_to_abc")

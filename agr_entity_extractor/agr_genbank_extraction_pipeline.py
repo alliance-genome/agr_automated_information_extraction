@@ -17,11 +17,13 @@ The gene extraction jobs are owned by the MOD's gene extraction pipeline
 bert_entity_extraction/annotation_helper.py for FB), so this pipeline never marks
 a job started, done or failed. Run it before that pipeline, which completes the
 jobs. Because nothing re-queues a reference after that, a reference this pipeline
-could not finish (no main Markdown yet, accessions NCBI could not resolve, a
-failed download or tag) is logged for a re-run with -r and the pipeline exits
-non-zero. That exit is a report, not a gate: the job runner should still run the
-gene extraction pipeline, or one NCBI outage would stall every MOD's gene
-extraction. A reference with unresolved accessions is not tagged at all.
+could not finish is logged for a re-run with -r. A failure (accessions NCBI could
+not resolve, an unreadable MD file, a failed download or tag) makes the pipeline
+exit non-zero; a reference with unresolved accessions is not tagged at all. That
+exit is a report, not a gate: the job runner should still run the gene extraction
+pipeline, or one NCBI outage would stall every MOD's gene extraction. A reference
+with no main MD yet is routine (conversion lags behind new jobs), so it is logged
+with its own count and re-run command and does not change the exit code.
 It sends no negative tags: a paper without accessions says nothing about genes.
 """
 import argparse
@@ -54,6 +56,8 @@ SOURCE_DESCRIPTION = ("Alliance extraction pipeline that uses a regular expressi
                       "matching Alliance genes with the reference")
 DATA_NOVELTY = "ATP:0000335"
 MAIN_SOURCE = "main"
+# Reason for a reference with no converted main MD yet: logged for a re-run, not a failure.
+NO_MAIN_MARKDOWN = "no main Markdown"
 
 DOWNLOAD_DIR = "/data/agr_entity_extraction/to_extract_genbank"
 ACCESSION_CACHE_PATH = "/data/agr_entity_extraction/cache/genbank_accession_genes.json"
@@ -168,7 +172,7 @@ def find_reference_hits(curies: List[str], md_dir: str,
             unread[curie] = f"could not read Markdown: {exc}"
             continue
         if not any(source == MAIN_SOURCE for source, _ in texts):
-            unread[curie] = "no main Markdown"
+            unread[curie] = NO_MAIN_MARKDOWN
             continue
         ref_hits = collect_reference_hits(texts, max_accessions_per_supplement)
         for source, n_hits in ref_hits.skipped_supplements:
@@ -395,12 +399,20 @@ def main():
         for fh in (test_fh, hits_fh):
             if fh:
                 fh.close()
-    if incomplete:
-        for mod_abbr, refs in sorted(incomplete.items()):
-            logger.error("%s: %d references not fully tagged; re-run with: --mod %s -r %s", mod_abbr, len(refs),
-                         mod_abbr, ",".join(sorted(refs)))
-            for curie, reason in sorted(refs.items()):
+    failed = False
+    for mod_abbr, refs in sorted(incomplete.items()):
+        no_markdown = sorted(curie for curie, reason in refs.items() if reason == NO_MAIN_MARKDOWN)
+        if no_markdown:
+            logger.warning("%s: %d references have no main Markdown yet; once converted, re-run with: "
+                           "--mod %s -r %s", mod_abbr, len(no_markdown), mod_abbr, ",".join(no_markdown))
+        failures = {curie: reason for curie, reason in refs.items() if reason != NO_MAIN_MARKDOWN}
+        if failures:
+            failed = True
+            logger.error("%s: %d references not fully tagged; re-run with: --mod %s -r %s", mod_abbr,
+                         len(failures), mod_abbr, ",".join(sorted(failures)))
+            for curie, reason in sorted(failures.items()):
                 logger.error("  %s: %s", curie, reason)
+    if failed:
         sys.exit(1)
     logger.info("Finished GenBank/RefSeq gene extraction.")
 
