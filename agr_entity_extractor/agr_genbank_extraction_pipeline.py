@@ -12,13 +12,16 @@ curator decision on SCRUM-6371):
 4. Send one gene entity tag per gene with source ``abc_genbank_extraction``
    (ECO:0008023, regular expression method).
 
-The gene extraction jobs are shared with agr_entity_extraction_pipeline_fast.py,
-which owns their status, so this pipeline never marks a job started, done or
-failed. Run it before the gene extraction pipeline, which completes the jobs.
-Because nothing re-queues a reference after that, a reference whose accessions
-could not all be resolved (NCBI down, A-team lookup or download failure) is not
-tagged at all; it is logged for a re-run with -r and the pipeline exits non-zero
-so the job runner can hold off the gene extraction pipeline.
+The gene extraction jobs are owned by the MOD's gene extraction pipeline
+(agr_entity_extraction_pipeline_fast.py, or FlyBERT in
+bert_entity_extraction/annotation_helper.py for FB), so this pipeline never marks
+a job started, done or failed. Run it before that pipeline, which completes the
+jobs. Because nothing re-queues a reference after that, a reference this pipeline
+could not finish (no main Markdown yet, accessions NCBI could not resolve, a
+failed download or tag) is logged for a re-run with -r and the pipeline exits
+non-zero. That exit is a report, not a gate: the job runner should still run the
+gene extraction pipeline, or one NCBI outage would stall every MOD's gene
+extraction. A reference with unresolved accessions is not tagged at all.
 It sends no negative tags: a paper without accessions says nothing about genes.
 """
 import argparse
@@ -151,23 +154,28 @@ def format_note(accessions: List[str], sources: Dict[str, Set[str]]) -> str:
 
 def find_reference_hits(curies: List[str], md_dir: str,
                         max_accessions_per_supplement: int = DEFAULT_MAX_ACCESSIONS_PER_SUPPLEMENT,
-                        include_supplements: bool = True) -> Dict[str, ReferenceHits]:
-    """Return {curie: ReferenceHits} for the references in ``md_dir`` that contain accessions."""
+                        include_supplements: bool = True
+                        ) -> Tuple[Dict[str, ReferenceHits], Dict[str, str]]:
+    """Return ({curie: ReferenceHits} for the references in ``md_dir`` that contain accessions,
+    {curie: reason} for the references whose main MD is missing or unreadable)."""
     per_reference: Dict[str, ReferenceHits] = {}
+    unread: Dict[str, str] = {}
     for curie in curies:
         try:
             texts = read_reference_texts(md_dir, curie, include_supplements)
         except Exception as exc:
             logger.warning("%s: could not read MD files: %s", curie, exc)
+            unread[curie] = f"could not read Markdown: {exc}"
             continue
-        if not texts:
+        if not any(source == MAIN_SOURCE for source, _ in texts):
+            unread[curie] = "no main Markdown"
             continue
         ref_hits = collect_reference_hits(texts, max_accessions_per_supplement)
         for source, n_hits in ref_hits.skipped_supplements:
             logger.info("%s: skipping %s with %d accessions (data table)", curie, source, n_hits)
         if ref_hits.hits:
             per_reference[curie] = ref_hits
-    return per_reference
+    return per_reference, unread
 
 
 def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: NcbiAccessionResolver,
@@ -179,22 +187,25 @@ def process_references(mod_abbr: str, curies: List[str], md_dir: str, resolver: 
     """Extract and tag genes for references whose MD files are in ``md_dir``.
 
     Returns (number of gene tags sent or written in test mode, {curie: reason} for
-    references to re-run). A reference is listed when some of its accessions could not
-    be resolved, in which case it is not tagged at all, or when the ABC refused or
-    failed to store one of its tags. Re-running it with -r is safe: the ABC treats a
-    tag that already exists, with the same note, as a duplicate.
+    references to re-run). A reference is listed when its main MD is missing or
+    unreadable, when some of its accessions could not be resolved, in which case it is
+    not tagged at all, or when the ABC refused or failed to store one of its tags.
+    Re-running it with -r is safe: the ABC treats a tag that already exists, with the
+    same note, as a duplicate.
     """
     taxon = MOD_TAXON_MAPPING[mod_abbr]
-    per_reference = find_reference_hits(curies, md_dir, max_accessions_per_supplement, include_supplements)
+    per_reference, incomplete = find_reference_hits(curies, md_dir, max_accessions_per_supplement,
+                                                    include_supplements)
+    for curie, reason in sorted(incomplete.items()):
+        logger.warning("%s: not read, %s", curie, reason)
     if not per_reference:
-        return 0, {}
+        return 0, incomplete
 
     all_hits: Dict[str, AccessionHit] = {}
     for ref_hits in per_reference.values():
         all_hits.update(ref_hits.hits)
     accession_genes = resolver.resolve(all_hits.values())
     resolver.save_cache()
-    incomplete: Dict[str, str] = {}
     for curie, ref_hits in per_reference.items():
         unresolved = sorted(a for a in ref_hits.hits if accession_genes.get(a, None) is None)
         if unresolved:

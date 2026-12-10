@@ -127,6 +127,22 @@ def test_failed_tag_send_is_reported_for_a_re_run(mock_texts, _lookup, mock_send
 
 
 @patch.object(pipeline, "send_entity_tag_to_abc")
+def test_references_without_main_markdown_are_reported_for_a_re_run(mock_send, tmp_path):
+    """FlyBERT can complete a job from PMC nXML, so a paper not read here must be listed."""
+    _write(tmp_path / "AGRKB_1.md", "# Title\n\nNo accessions here.\n")
+    _write(tmp_path / "AGRKB_2.supp_1.md", "| Rora | AK159011 |\n")
+    resolver = MagicMock()
+
+    n, incomplete = pipeline.process_references("FB", ["AGRKB:1", "AGRKB:2", "AGRKB:3"], str(tmp_path),
+                                                resolver, tet_source_id=7)
+
+    assert n == 0
+    assert incomplete == {"AGRKB:2": "no main Markdown", "AGRKB:3": "no main Markdown"}
+    resolver.resolve.assert_not_called()
+    mock_send.assert_not_called()
+
+
+@patch.object(pipeline, "send_entity_tag_to_abc")
 @patch.object(pipeline, "get_alliance_genes_for_ncbi_gene_ids", return_value={19883: ["MGI:104661"]})
 def test_process_references_test_mode_reads_md_dir_and_sends_nothing(_lookup, mock_send, tmp_path):
     _write(tmp_path / "AGRKB_1.md", "# Title\n\nThe Rora transcript (GenBank NM_013646.3).\n")
