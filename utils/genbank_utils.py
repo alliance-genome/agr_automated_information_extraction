@@ -62,6 +62,13 @@ NON_INSDC_PREFIXES = frozenset({
     "CBG", "CBN", "CBP", "CJA", "CRE", "PPA", "BKK",
 })
 
+# Allele and insertion names are superscripts glued to a gene symbol, written
+# "vkg[G00454]", "vkg<sup>G00454</sup>" or "vkg^G00454^" in the converted
+# Markdown. G00454 is a protein-trap line, but also an old GenBank record that
+# NCBI links to an unrelated gene, so a hit in that position is not an accession.
+_ALLELE_OPEN_RE = re.compile(r'[A-Za-z0-9)\-](?:\[|<sup>|\^)$')
+_ALLELE_CLOSE = ("]", "</sup>", "^")
+
 # Words that, near a hit, show the author meant a sequence accession.
 CONTEXT_RE = re.compile(r'GenBank|EMBL|DDBJ|\bENA\b|accession|\bAcc\.|RefSeq|NCBI', re.IGNORECASE)
 CONTEXT_WINDOW = 150
@@ -97,8 +104,15 @@ def _is_excluded_genbank(accession: str) -> bool:
     )
 
 
+def _is_allele_name(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] is a superscript allele name such as "vkg[G00454]"."""
+    return bool(_ALLELE_OPEN_RE.search(text[max(0, start - 6):start])) and text.startswith(_ALLELE_CLOSE, end)
+
+
 def find_accessions(text: str) -> Dict[str, AccessionHit]:
     """Return every candidate accession in ``text``, keyed by unversioned accession.
+
+    Hits written as allele superscripts (``vkg[G00454]``) are skipped.
 
     ``has_context`` is True when any occurrence has an accession keyword
     (GenBank, RefSeq, accession, ...) within CONTEXT_WINDOW characters.
@@ -110,6 +124,8 @@ def find_accessions(text: str) -> Dict[str, AccessionHit]:
         for match in regex.finditer(text):
             accession = match.group(1)
             if regex is GENBANK_RE and _is_excluded_genbank(accession):
+                continue
+            if _is_allele_name(text, match.start(), match.end()):
                 continue
             hit = hits.get(accession)
             if hit is None:

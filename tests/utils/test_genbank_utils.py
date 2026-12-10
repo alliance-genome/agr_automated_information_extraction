@@ -25,6 +25,8 @@ from utils.genbank_utils import (
     ("daf-2 _NM_001256799.2_", "NM_001256799"),
     ("PP738530 for RNA2", "PP738530"),
     ("AAAA01000001", "AAAA01000001"),
+    ("cloned into pUAST [AF123456]", "AF123456"),   # bracketed, but not glued to a symbol
+    ("GenBank: [AF123456]", "AF123456"),
 ])
 def test_find_accessions_matches_accession_formats(text, expected):
     assert expected in find_accessions(text)
@@ -46,6 +48,9 @@ def test_find_accessions_matches_accession_formats(text, expected):
     "WP_000000001",                 # prokaryotic protein, no gene
     "strain N2",
     "p.A123456",                    # protein change notation
+    "*y[1] w[*]; P{w[+mC] = PTT-un}vkg[G00454]* (BDSC 98434)",  # FlyBase insertion allele
+    "vkg<sup>G00454</sup> flies",   # allele as HTML superscript
+    "vkg^G00454^ flies",            # allele as Markdown superscript
 ])
 def test_find_accessions_rejects_non_accessions(text):
     assert find_accessions(text) == {}
