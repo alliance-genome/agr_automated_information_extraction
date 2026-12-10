@@ -328,7 +328,10 @@ def classify_documents(input_docs_dir: str, embedding_model_path: str = None, cl
         word_to_index = {word: idx for idx, word in enumerate(embedding_model.get_words())}
 
     for _, (file_path, fulltext, _, _) in enumerate(documents, start=1):
-        doc_embedding = get_document_embedding(embedding_model, fulltext, word_to_index=word_to_index)
+        # Same preprocessing as _build_feature_matrix() so the model sees training-shaped features
+        # (BioWordVec is lowercase; raw text loses capitalized and punctuation-attached words).
+        text = remove_stopwords(fulltext).lower()
+        doc_embedding = get_document_embedding(embedding_model, text, word_to_index=word_to_index)
         X.append(doc_embedding)
         files_loaded.append(file_path)
         valid_embeddings.append(not np.all(doc_embedding == np.zeros_like(doc_embedding)))
