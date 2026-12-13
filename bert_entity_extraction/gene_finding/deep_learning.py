@@ -17,6 +17,7 @@
  # along with Fly Base Annotation Helper. If not, see <http://www.gnu.org/licenses/>.
 """
 from transformers import AutoTokenizer, AutoModelForSequenceClassification, pipeline
+from transformers.utils import logging as transformers_logging
 import logging
 import os
 import sys
@@ -40,7 +41,15 @@ def initialize(path_to_model):
         tokenizer = AutoTokenizer.from_pretrained(scibert, model_max_length=512)
         logger.info(f"Model path is {path_to_model}")
         model = AutoModelForSequenceClassification.from_pretrained(path_to_model, num_labels=2)
-        model_pipeline = pipeline("sentiment-analysis", model=model, tokenizer=tokenizer, device=-1)
+        # pipeline() logs "Device set to use cpu" as a warning on stderr, which the log
+        # stream labels ERROR and alerts on every run (SCRUM-7136). Silence transformers'
+        # warnings for this call only, so later ones still show.
+        verbosity = transformers_logging.get_verbosity()
+        transformers_logging.set_verbosity_error()
+        try:
+            model_pipeline = pipeline("sentiment-analysis", model=model, tokenizer=tokenizer, device=-1)
+        finally:
+            transformers_logging.set_verbosity(verbosity)
 
 
 def get_gene(fbrf, candidates, fbid_to_symbol):
