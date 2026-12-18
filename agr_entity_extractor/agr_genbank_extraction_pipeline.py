@@ -54,7 +54,8 @@ SOURCE_METHOD = "abc_genbank_extraction"
 SOURCE_DESCRIPTION = ("Alliance extraction pipeline that uses a regular expression to find GenBank and "
                       "RefSeq accessions in references, links them to NCBI Gene IDs and associates the "
                       "matching Alliance genes with the reference")
-DATA_NOVELTY = "ATP:0000335"
+# "existing data", as every other gene entity tag (ATP:0000335 is the parent term, shown as no value).
+DATA_NOVELTY = "ATP:0000334"
 MAIN_SOURCE = "main"
 # Reason for a reference with no converted main MD yet: logged for a re-run, not a failure.
 NO_MAIN_MARKDOWN = "no main Markdown"

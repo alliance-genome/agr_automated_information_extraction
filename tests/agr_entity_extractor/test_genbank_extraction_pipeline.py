@@ -100,6 +100,7 @@ def test_process_references_sends_one_tag_per_gene(mock_texts, mock_lookup, mock
     assert kwargs["topic"] == kwargs["entity_type"] == "ATP:0000005"
     assert kwargs["species"] == "NCBITaxon:10090"
     assert kwargs["tet_source_id"] == 7
+    assert kwargs["data_novelty"] == "ATP:0000334"   # existing data, like the MODs' other gene tags
     assert kwargs["note"] == "GenBank/RefSeq accession: AK159011 (supplement), NM_013646 (supplement)"
     assert "negated" not in kwargs
     rows = [line.split("\t") for line in hits_fh.getvalue().splitlines()]
